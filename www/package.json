@@ -12,5 +12,8 @@
     "vite": "^5.2.0",
     "vite-plugin-top-level-await": "^1.4.1",
     "vite-plugin-wasm": "^3.3.0"
+  },
+  "dependencies": {
+    "firebase": "^13.4.0"
   }
 }
