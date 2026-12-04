@@ -160,6 +160,21 @@ pub fn apply_oklch_adjustments(
 ) {
     use core::f32::consts::PI;
 
+    if pixels.len() % 4 != 0
+        || !lightness_shift.is_finite()
+        || !chroma_scale.is_finite()
+        || !hue_rotation_deg.is_finite()
+        || !sel_hue_center_deg.is_finite()
+        || !sel_hue_range_deg.is_finite()
+        || !sel_chroma_boost.is_finite()
+    {
+        return;
+    }
+
+    let chroma_scale = chroma_scale.max(0.0);
+    let sel_hue_range_deg = sel_hue_range_deg.max(0.0);
+    let sel_chroma_boost = sel_chroma_boost.max(0.0);
+
     // Pre-compute radian conversions (avoid per-pixel divisions)
     let hue_rotation_rad = hue_rotation_deg * (PI / 180.0);
     let sel_center_rad = sel_hue_center_deg * (PI / 180.0);
@@ -226,7 +241,45 @@ pub fn apply_oklch_adjustments(
 
         // ── Inverse path: OKLCH → OKLab → Linear → sRGB ────────────────────
         let (out_l, out_a, out_b) = oklch_to_oklab(oklch_l, oklch_c, oklch_h);
-        let (r_out, g_out, b_out) = oklab_to_linear(out_l, out_a, out_b);
+        let (mut r_out, mut g_out, mut b_out) = oklab_to_linear(out_l, out_a, out_b);
+
+        // Smooth hue-preserving chroma gamut compression when out of sRGB linear [0, 1]
+        if r_out < 0.0 || r_out > 1.0 || g_out < 0.0 || g_out > 1.0 || b_out < 0.0 || b_out > 1.0 {
+            if out_l <= 0.0 {
+                r_out = 0.0;
+                g_out = 0.0;
+                b_out = 0.0;
+            } else if out_l >= 1.0 {
+                r_out = 1.0;
+                g_out = 1.0;
+                b_out = 1.0;
+            } else {
+                let cos_h = oklch_h.cos();
+                let sin_h = oklch_h.sin();
+                let mut lo = 0.0f32;
+                let mut hi = oklch_c;
+                let mut best_rgb = oklab_to_linear(out_l, 0.0, 0.0);
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    let cand = oklab_to_linear(out_l, mid * cos_h, mid * sin_h);
+                    if cand.0 >= 0.0
+                        && cand.0 <= 1.0
+                        && cand.1 >= 0.0
+                        && cand.1 <= 1.0
+                        && cand.2 >= 0.0
+                        && cand.2 <= 1.0
+                    {
+                        lo = mid;
+                        best_rgb = cand;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                r_out = best_rgb.0;
+                g_out = best_rgb.1;
+                b_out = best_rgb.2;
+            }
+        }
 
         pixels[i]     = linear_to_srgb(r_out);
         pixels[i + 1] = linear_to_srgb(g_out);

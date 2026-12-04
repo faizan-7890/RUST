@@ -2,9 +2,15 @@
 
 #[inline(always)]
 fn clamp_u8(val: f32) -> u8 {
-    if val < 0.0 {
+    if !val.is_finite() {
+        if val.is_sign_positive() && val.is_infinite() {
+            255
+        } else {
+            0
+        }
+    } else if val <= 0.0 {
         0
-    } else if val > 255.0 {
+    } else if val >= 255.0 {
         255
     } else {
         val as u8
@@ -22,10 +28,15 @@ pub fn generate_spline_lut(points: &[f32]) -> Vec<u8> {
 
     let mut pts: Vec<(f32, f32)> = points
         .chunks_exact(2)
+        .filter(|c| c[0].is_finite() && c[1].is_finite())
         .map(|c| (c[0].clamp(0.0, 255.0), c[1].clamp(0.0, 255.0)))
         .collect();
 
-    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    if pts.len() < 2 {
+        return (0..=255).map(|i| i as u8).collect();
+    }
+
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // Ensure boundary points at x=0 and x=255
     if pts[0].0 > 0.0 {
@@ -115,7 +126,12 @@ pub fn apply_tone_curves(
     g_lut: &[u8],
     b_lut: &[u8],
 ) {
-    if master_lut.len() < 256 || r_lut.len() < 256 || g_lut.len() < 256 || b_lut.len() < 256 {
+    if buffer.len() % 4 != 0
+        || master_lut.len() < 256
+        || r_lut.len() < 256
+        || g_lut.len() < 256
+        || b_lut.len() < 256
+    {
         return;
     }
 
@@ -138,6 +154,9 @@ pub fn apply_tone_curves(
 
 /// Converts RGBA pixels to grayscale using standard ITU-R BT.601 luminance coefficients.
 pub fn apply_grayscale(buffer: &mut [u8]) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         let r = chunk[0] as f32;
         let g = chunk[1] as f32;
@@ -151,6 +170,9 @@ pub fn apply_grayscale(buffer: &mut [u8]) {
 
 /// Inverts color channels (255 - value), preserving alpha.
 pub fn apply_invert(buffer: &mut [u8]) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         chunk[0] = 255 - chunk[0];
         chunk[1] = 255 - chunk[1];
@@ -160,6 +182,9 @@ pub fn apply_invert(buffer: &mut [u8]) {
 
 /// Applies a warm vintage sepia matrix transformation.
 pub fn apply_sepia(buffer: &mut [u8]) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         let r = chunk[0] as f32;
         let g = chunk[1] as f32;
@@ -177,9 +202,10 @@ pub fn apply_sepia(buffer: &mut [u8]) {
 
 /// Adjusts brightness in the range [-255.0, 255.0].
 pub fn apply_brightness(buffer: &mut [u8], value: f32) {
-    if value == 0.0 {
+    if buffer.len() % 4 != 0 || !value.is_finite() || value == 0.0 {
         return;
     }
+    let value = value.clamp(-255.0, 255.0);
     for chunk in buffer.chunks_exact_mut(4) {
         chunk[0] = clamp_u8(chunk[0] as f32 + value);
         chunk[1] = clamp_u8(chunk[1] as f32 + value);
@@ -190,9 +216,11 @@ pub fn apply_brightness(buffer: &mut [u8], value: f32) {
 /// Adjusts contrast with factor around midpoint 128.0.
 /// `contrast` range: [-100.0, 100.0]
 pub fn apply_contrast(buffer: &mut [u8], contrast: f32) {
-    if contrast == 0.0 {
+    if buffer.len() % 4 != 0 || !contrast.is_finite() || contrast == 0.0 {
         return;
     }
+    // Clamp away from 259.0 to prevent division by zero or sign inversion.
+    let contrast = contrast.clamp(-255.0, 258.0);
     let factor = (259.0 * (contrast + 255.0)) / (255.0 * (259.0 - contrast));
     for chunk in buffer.chunks_exact_mut(4) {
         chunk[0] = clamp_u8(factor * (chunk[0] as f32 - 128.0) + 128.0);
@@ -203,7 +231,7 @@ pub fn apply_contrast(buffer: &mut [u8], contrast: f32) {
 
 /// Adjusts saturation. `saturation` = 1.0 is neutral, 0.0 is grayscale, > 1.0 is vivid.
 pub fn apply_saturation(buffer: &mut [u8], saturation: f32) {
-    if (saturation - 1.0).abs() < f32::EPSILON {
+    if buffer.len() % 4 != 0 || !saturation.is_finite() || (saturation - 1.0).abs() < f32::EPSILON {
         return;
     }
     for chunk in buffer.chunks_exact_mut(4) {
@@ -220,6 +248,9 @@ pub fn apply_saturation(buffer: &mut [u8], saturation: f32) {
 
 /// Rotates hue around the RGB color wheel by `angle_deg` degrees.
 pub fn apply_hue_rotate(buffer: &mut [u8], angle_deg: f32) {
+    if buffer.len() % 4 != 0 || !angle_deg.is_finite() || angle_deg == 0.0 {
+        return;
+    }
     let rad = angle_deg.to_radians();
     let cos_a = rad.cos();
     let sin_a = rad.sin();
@@ -255,13 +286,14 @@ pub fn apply_hue_rotate(buffer: &mut [u8], angle_deg: f32) {
 
 /// Applies non-linear gamma correction using a 256-value Lookup Table (LUT).
 pub fn apply_gamma(buffer: &mut [u8], gamma: f32) {
-    if (gamma - 1.0).abs() < f32::EPSILON || gamma <= 0.0 {
+    if buffer.len() % 4 != 0 || !gamma.is_finite() || (gamma - 1.0).abs() < f32::EPSILON || gamma <= 0.0 {
         return;
     }
+    let gamma = gamma.clamp(0.01, 100.0);
     let inv_gamma = 1.0 / gamma;
     let mut lut = [0u8; 256];
-    for i in 0..256 {
-        lut[i] = clamp_u8(255.0 * ((i as f32 / 255.0).powf(inv_gamma)));
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = clamp_u8(255.0 * ((i as f32 / 255.0).powf(inv_gamma)));
     }
 
     for chunk in buffer.chunks_exact_mut(4) {
@@ -273,6 +305,9 @@ pub fn apply_gamma(buffer: &mut [u8], gamma: f32) {
 
 /// Threshold binarization: turns pixels to white or black based on luminance cutoff.
 pub fn apply_threshold(buffer: &mut [u8], threshold: u8) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         let lum = (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as u8;
         let val = if lum >= threshold { 255 } else { 0 };
@@ -284,6 +319,9 @@ pub fn apply_threshold(buffer: &mut [u8], threshold: u8) {
 
 /// Posterizes the image into discrete tonal bands.
 pub fn apply_posterize(buffer: &mut [u8], levels: u8) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     let levels = levels.max(2) as f32;
     let step = 255.0 / (levels - 1.0);
     for chunk in buffer.chunks_exact_mut(4) {
@@ -295,6 +333,9 @@ pub fn apply_posterize(buffer: &mut [u8], levels: u8) {
 
 /// Solarization effect (inverts tones above a threshold).
 pub fn apply_solarize(buffer: &mut [u8], threshold: u8) {
+    if buffer.len() % 4 != 0 {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         if chunk[0] > threshold {
             chunk[0] = 255 - chunk[0];
@@ -310,18 +351,43 @@ pub fn apply_solarize(buffer: &mut [u8], threshold: u8) {
 
 /// Applies a photographic vignette darkening towards the perimeter.
 pub fn apply_vignette(buffer: &mut [u8], width: u32, height: u32, radius: f32, intensity: f32) {
-    let cx = width as f32 / 2.0;
-    let cy = height as f32 / 2.0;
-    let max_dist = (cx * cx + cy * cy).sqrt() * radius.max(0.1);
+    if width == 0
+        || height == 0
+        || !radius.is_finite()
+        || !intensity.is_finite()
+        || intensity <= 0.0
+    {
+        return;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if buffer.len() < expected {
+        return;
+    }
 
-    for y in 0..height {
+    let w = width as usize;
+    let h = height as usize;
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let max_dist = (cx * cx + cy * cy).sqrt() * radius.max(0.1);
+    if max_dist <= 0.0 || !max_dist.is_finite() {
+        return;
+    }
+
+    for y in 0..h {
         let dy = y as f32 - cy;
-        for x in 0..width {
+        let row_off = y * w;
+        for x in 0..w {
             let dx = x as f32 - cx;
             let dist = (dx * dx + dy * dy).sqrt();
-            let factor = (1.0 - (dist / max_dist).powf(2.0) * intensity).clamp(0.0, 1.0);
+            let ratio = dist / max_dist;
+            let factor = (1.0 - ratio * ratio * intensity).clamp(0.0, 1.0);
 
-            let idx = ((y * width + x) * 4) as usize;
+            let idx = (row_off + x) * 4;
             buffer[idx] = clamp_u8(buffer[idx] as f32 * factor);
             buffer[idx + 1] = clamp_u8(buffer[idx + 1] as f32 * factor);
             buffer[idx + 2] = clamp_u8(buffer[idx + 2] as f32 * factor);
@@ -331,6 +397,13 @@ pub fn apply_vignette(buffer: &mut [u8], width: u32, height: u32, radius: f32, i
 
 /// Adjusts individual color balance channels.
 pub fn apply_color_balance(buffer: &mut [u8], r_shift: f32, g_shift: f32, b_shift: f32) {
+    if buffer.len() % 4 != 0
+        || !r_shift.is_finite()
+        || !g_shift.is_finite()
+        || !b_shift.is_finite()
+    {
+        return;
+    }
     for chunk in buffer.chunks_exact_mut(4) {
         chunk[0] = clamp_u8(chunk[0] as f32 + r_shift);
         chunk[1] = clamp_u8(chunk[1] as f32 + g_shift);

@@ -1,16 +1,19 @@
 # Mutations executed via Firebase Data Connect against Cloud SQL PostgreSQL
 
-mutation UpsertUser($email: String, $displayName: String, $photoUrl: String) @auth(level: USER) {
+mutation UpsertUser($displayName: String, $photoUrl: String) @auth(level: USER) {
   user_upsert(
     data: {
       uid_expr: "auth.uid"
-      email: $email
+      email_expr: "auth.token.email"
       displayName: $displayName
       photoUrl: $photoUrl
     }
   )
 }
 
+# Storage path prefix scoping and activeLutId ownership/visibility are enforced here via CEL/transaction
+# checks. Full canonical path validation (control-character rejection, single-segment traversal checks,
+# and Storage object existence) is additionally enforced server-side in Cloud Functions.
 mutation CreateProject(
   $name: String!
   $width: Int!
@@ -22,7 +25,27 @@ mutation CreateProject(
   $filterState: Any!
   $toneCurves: Any!
   $isPublic: Boolean!
-) @auth(level: USER) {
+) @auth(
+  expr: "auth != null && auth.uid != null && vars.sourceStoragePath.startsWith('users/' + auth.uid + '/projects/') && !vars.sourceStoragePath.contains('..') && !vars.sourceStoragePath.contains('//') && !vars.sourceStoragePath.contains('\\\\') && (!has(vars.maskStoragePath) || vars.maskStoragePath == null || (vars.maskStoragePath.startsWith('users/' + auth.uid + '/projects/') && !vars.maskStoragePath.contains('..') && !vars.maskStoragePath.contains('//') && !vars.maskStoragePath.contains('\\\\')))"
+) @transaction {
+  query @redact {
+    customLuts(
+      where: {
+        id: { eq: $activeLutId }
+        _or: [
+          { ownerUid: { eq_expr: "auth.uid" } }
+          { isPublic: { eq: true } }
+        ]
+      }
+      limit: 1
+    ) @check(
+      expr: "!has(vars.activeLutId) || vars.activeLutId == null || this.size() > 0"
+      message: "Invalid or inaccessible activeLutId"
+    ) {
+      id
+    }
+  }
+
   project_insert(
     data: {
       ownerUid_expr: "auth.uid"
@@ -59,13 +82,17 @@ mutation CreatePreset(
   )
 }
 
+# Storage path scoping and case-insensitive .cube extension check; full canonical path and
+# file-size/metadata verification are also enforced server-side in Cloud Functions.
 mutation RegisterCustomLut(
   $title: String!
   $lutSize: Int!
   $storagePath: String!
   $fileBytes: Int!
   $isPublic: Boolean!
-) @auth(level: USER) {
+) @auth(
+  expr: "auth != null && auth.uid != null && vars.storagePath.startsWith('users/' + auth.uid + '/luts/') && !vars.storagePath.contains('..') && !vars.storagePath.contains('//') && !vars.storagePath.contains('\\\\') && vars.storagePath.matches('(?i).*\\\\.cube$')"
+) {
   customLut_insert(
     data: {
       ownerUid_expr: "auth.uid"

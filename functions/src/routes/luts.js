@@ -1,10 +1,17 @@
 import { Router } from "express";
 import { ensureUserRecord, query } from "../db/pool.js";
 import { requireAuth } from "../middleware/auth.js";
-import { createLutSchema, validateBody } from "../validation/schemas.js";
+import {
+  createLutSchema,
+  isSafeUserStoragePath,
+  parsePagination,
+  validateBody,
+  validateUuidParam,
+} from "../validation/schemas.js";
 
 const router = Router();
 router.use(requireAuth);
+router.param("id", validateUuidParam("id"));
 
 const LUT_COLUMNS = `
   id, owner_uid AS "ownerUid", title, lut_size AS "lutSize",
@@ -15,13 +22,17 @@ const LUT_COLUMNS = `
 /** GET /v1/luts — list user's custom 3D LUT metadata records */
 router.get("/", async (req, res, next) => {
   try {
+    const page = parsePagination(req.query, { defaultLimit: 100, maxLimit: 100 });
+    if (!page.success) {
+      return res.status(400).json({ error: page.error });
+    }
     const { rows } = await query(
       `SELECT ${LUT_COLUMNS}
        FROM custom_luts
        WHERE owner_uid = $1 OR is_public = TRUE
        ORDER BY created_at DESC
-       LIMIT 100`,
-      [req.user.uid]
+       LIMIT $2 OFFSET $3`,
+      [req.user.uid, page.limit, page.offset]
     );
     res.json({ luts: rows });
   } catch (err) {
@@ -32,14 +43,15 @@ router.get("/", async (req, res, next) => {
 /** POST /v1/luts — register a .cube LUT uploaded to Firebase Storage */
 router.post("/", validateBody(createLutSchema), async (req, res, next) => {
   try {
-    await ensureUserRecord(req.user);
     const lut = req.validated;
     const expectedPrefix = `users/${req.user.uid}/luts/`;
-    if (!lut.storagePath.startsWith(expectedPrefix)) {
+    if (!isSafeUserStoragePath(lut.storagePath, req.user.uid, "luts")) {
       return res.status(403).json({
-        error: `storagePath must reside under ${expectedPrefix}`,
+        error: `storagePath must be a valid path under ${expectedPrefix}`,
       });
     }
+
+    await ensureUserRecord(req.user);
 
     const { rows } = await query(
       `INSERT INTO custom_luts (owner_uid, title, lut_size, storage_path, file_bytes, is_public)

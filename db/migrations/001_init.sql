@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS custom_luts (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_uid    TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
     title        TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 120),
-    lut_size     SMALLINT NOT NULL CHECK (lut_size BETWEEN 2 AND 65),
+    lut_size     INTEGER NOT NULL CHECK (lut_size BETWEEN 2 AND 65),
     storage_path TEXT NOT NULL,
     file_bytes   INTEGER NOT NULL CHECK (file_bytes > 0),
     is_public    BOOLEAN NOT NULL DEFAULT FALSE,
@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS custom_luts (
 
 CREATE INDEX IF NOT EXISTS idx_custom_luts_owner
     ON custom_luts (owner_uid, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_custom_luts_public
+    ON custom_luts (is_public, created_at DESC)
+    WHERE is_public = TRUE;
 
 -- 3. Image Editing Projects (Filter/OKLCH/Lens/Curves state + Storage refs)
 CREATE TABLE IF NOT EXISTS projects (
@@ -67,6 +71,10 @@ CREATE INDEX IF NOT EXISTS idx_projects_owner_updated
 CREATE INDEX IF NOT EXISTS idx_projects_public
     ON projects (is_public, updated_at DESC)
     WHERE is_public = TRUE;
+
+CREATE INDEX IF NOT EXISTS idx_projects_active_lut
+    ON projects (active_lut_id)
+    WHERE active_lut_id IS NOT NULL;
 
 CREATE TRIGGER trg_projects_updated_at
     BEFORE UPDATE ON projects

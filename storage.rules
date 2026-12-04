@@ -6,14 +6,22 @@ service firebase.storage {
       return request.auth != null && request.auth.uid == uid;
     }
 
-    // Source images & alpha masks scoped to each user's project directory
+    // Reads are intentionally owner-only (`isOwner(uid)`). Public projects and
+    // public LUTs (`is_public = true` in PostgreSQL) must be served via backend
+    // signed URLs minted after DB authorization checks, not direct bucket reads.
+
+    // Source raster images & binary alpha masks scoped to each user's project directory
     match /users/{uid}/projects/{projectId}/{fileName} {
       allow read: if isOwner(uid);
-      allow write: if isOwner(uid)
+      allow create, update: if isOwner(uid)
         && request.resource.size <= 50 * 1024 * 1024
+        && request.resource.contentType != null
         && (
-          request.resource.contentType.matches('image/.*') ||
-          request.resource.contentType == 'application/octet-stream'
+          request.resource.contentType.lower().matches('image/(png|jpeg|webp|avif|gif|bmp|tiff)') ||
+          (
+            request.resource.contentType.lower() == 'application/octet-stream' &&
+            fileName.lower().matches('^(mask|alpha_mask)(\\.(bin|raw|mask))?$|.*\\.(mask|bin|raw)$')
+          )
         );
       allow delete: if isOwner(uid);
     }
@@ -21,9 +29,14 @@ service firebase.storage {
     // Custom .cube 3D LUT files
     match /users/{uid}/luts/{lutFile} {
       allow read: if isOwner(uid);
-      allow write: if isOwner(uid)
+      allow create, update: if isOwner(uid)
         && request.resource.size <= 10 * 1024 * 1024
-        && lutFile.matches('.*\\.cube$');
+        && lutFile.lower().matches('.*\\.cube$')
+        && request.resource.contentType != null
+        && (
+          request.resource.contentType.lower() == 'text/plain' ||
+          request.resource.contentType.lower() == 'application/octet-stream'
+        );
       allow delete: if isOwner(uid);
     }
   }

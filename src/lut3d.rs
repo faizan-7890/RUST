@@ -2,26 +2,40 @@
 //!
 //! Supports standard Adobe / DaVinci Resolve `.cube` ASCII files and procedural film emulations.
 
+const MIN_LUT_SIZE: usize = 2;
+const MAX_LUT_SIZE: usize = 256;
+
 pub struct Lut3D {
     pub title: String,
     pub size: usize,
     pub data: Vec<f32>, // Flat array of [r, g, b] * size^3
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
 }
 
 impl Lut3D {
     pub fn new(size: usize, title: String) -> Self {
-        let total = size * size * size * 3;
+        let clamped_size = size.clamp(MIN_LUT_SIZE, MAX_LUT_SIZE);
+        let total = clamped_size
+            .checked_mul(clamped_size)
+            .and_then(|s2| s2.checked_mul(clamped_size))
+            .and_then(|s3| s3.checked_mul(3))
+            .expect("3D LUT allocation size overflow");
         Self {
             title,
-            size,
+            size: clamped_size,
             data: vec![0.0f32; total],
+            domain_min: [0.0, 0.0, 0.0],
+            domain_max: [1.0, 1.0, 1.0],
         }
     }
 
     /// Parses an industry-standard ASCII `.cube` file.
     pub fn parse_cube(content: &str) -> Result<Self, String> {
-        let mut size = 0usize;
+        let mut size: Option<usize> = None;
         let mut title = String::from("Custom LUT");
+        let mut domain_min = [0.0f32; 3];
+        let mut domain_max = [1.0f32; 3];
         let mut table_data: Vec<f32> = Vec::new();
 
         for line in content.lines() {
@@ -30,68 +44,164 @@ impl Lut3D {
                 continue;
             }
 
-            if trimmed.starts_with("LUT_3D_SIZE") {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    size = parts[1].parse::<usize>().map_err(|e| e.to_string())?;
-                }
-            } else if trimmed.starts_with("TITLE") {
-                title = trimmed
-                    .trim_start_matches("TITLE")
-                    .trim()
-                    .trim_matches('"')
-                    .to_string();
-            } else if trimmed.starts_with("DOMAIN_MIN") || trimmed.starts_with("DOMAIN_MAX") {
-                continue;
-            } else {
-                // Parse float triplet: "r g b"
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    if let (Ok(r), Ok(g), Ok(b)) = (
-                        parts[0].parse::<f32>(),
-                        parts[1].parse::<f32>(),
-                        parts[2].parse::<f32>(),
-                    ) {
-                        table_data.push(r);
-                        table_data.push(g);
-                        table_data.push(b);
+            let mut parts = trimmed.split_whitespace();
+            let first = parts.next().unwrap_or("");
+
+            match first {
+                "LUT_3D_SIZE" => {
+                    if size.is_some() {
+                        return Err("Duplicate LUT_3D_SIZE directive".to_string());
                     }
+                    let size_str = parts
+                        .next()
+                        .ok_or_else(|| "Missing argument for LUT_3D_SIZE".to_string())?;
+                    if parts.next().is_some() {
+                        return Err("Unexpected extra arguments for LUT_3D_SIZE".to_string());
+                    }
+                    let parsed = size_str.parse::<usize>().map_err(|e| e.to_string())?;
+                    if !(MIN_LUT_SIZE..=MAX_LUT_SIZE).contains(&parsed) {
+                        return Err(format!(
+                            "LUT_3D_SIZE {} out of supported range {}..={}",
+                            parsed, MIN_LUT_SIZE, MAX_LUT_SIZE
+                        ));
+                    }
+                    size = Some(parsed);
+                }
+                "LUT_1D_SIZE" => {
+                    return Err("1D LUT files (LUT_1D_SIZE) are not supported".to_string());
+                }
+                "TITLE" => {
+                    let rest = trimmed["TITLE".len()..].trim();
+                    if rest.is_empty() {
+                        return Err("Missing argument for TITLE".to_string());
+                    }
+                    title = rest.trim_matches('"').to_string();
+                }
+                "DOMAIN_MIN" => {
+                    let r_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    let g_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    let b_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    if parts.next().is_some() {
+                        return Err("Unexpected extra arguments for DOMAIN_MIN".to_string());
+                    }
+                    let r = r_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    let g = g_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    let b = b_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err("Non-finite DOMAIN_MIN values".to_string());
+                    }
+                    domain_min = [r, g, b];
+                }
+                "DOMAIN_MAX" => {
+                    let r_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    let g_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    let b_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    if parts.next().is_some() {
+                        return Err("Unexpected extra arguments for DOMAIN_MAX".to_string());
+                    }
+                    let r = r_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    let g = g_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    let b = b_s.parse::<f32>().map_err(|e| e.to_string())?;
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err("Non-finite DOMAIN_MAX values".to_string());
+                    }
+                    domain_max = [r, g, b];
+                }
+                _ => {
+                    // Must be a float triplet: "r g b"
+                    let g_s = parts
+                        .next()
+                        .ok_or_else(|| format!("Malformed line in .cube file: {}", trimmed))?;
+                    let b_s = parts
+                        .next()
+                        .ok_or_else(|| format!("Malformed line in .cube file: {}", trimmed))?;
+                    if parts.next().is_some() {
+                        return Err(format!("Unexpected extra token on line: {}", trimmed));
+                    }
+                    let r = first.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    let g = g_s.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    let b = b_s.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err("Non-finite float value in LUT table".to_string());
+                    }
+                    table_data.push(r);
+                    table_data.push(g);
+                    table_data.push(b);
                 }
             }
         }
 
-        if size == 0 {
-            return Err("Missing or invalid LUT_3D_SIZE".to_string());
+        for c in 0..3 {
+            if domain_max[c] <= domain_min[c] {
+                return Err("Invalid LUT domain: DOMAIN_MAX must be greater than DOMAIN_MIN".to_string());
+            }
         }
 
-        let expected_floats = size * size * size * 3;
-        if table_data.len() < expected_floats {
+        let size = size.ok_or_else(|| "Missing LUT_3D_SIZE".to_string())?;
+        let expected_floats = size
+            .checked_mul(size)
+            .and_then(|s2| s2.checked_mul(size))
+            .and_then(|s3| s3.checked_mul(3))
+            .ok_or_else(|| "LUT_3D_SIZE arithmetic overflow".to_string())?;
+
+        if table_data.len() != expected_floats {
             return Err(format!(
-                "Incomplete LUT data: expected {} values, found {}",
+                "Mismatched LUT data: expected {} values, found {}",
                 expected_floats,
                 table_data.len()
             ));
         }
 
-        table_data.truncate(expected_floats);
-
         Ok(Self {
             title,
             size,
             data: table_data,
+            domain_min,
+            domain_max,
         })
+    }
+
+    #[inline]
+    fn has_valid_table(&self) -> bool {
+        if self.size < MIN_LUT_SIZE {
+            return false;
+        }
+        let Some(expected) = self
+            .size
+            .checked_mul(self.size)
+            .and_then(|s2| s2.checked_mul(self.size))
+            .and_then(|s3| s3.checked_mul(3))
+        else {
+            return false;
+        };
+        self.data.len() >= expected
     }
 
     /// High-throughput Trilinear 3D Interpolation.
     /// Maps input color (r, g, b) in [0.0, 1.0] to interpolated output color.
     #[inline(always)]
     pub fn sample_trilinear(&self, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+        if !self.has_valid_table() {
+            return (r, g, b);
+        }
         let n = self.size;
         let n_sub_1 = (n - 1) as f32;
 
-        let x = (r.clamp(0.0, 1.0) * n_sub_1).min(n_sub_1);
-        let y = (g.clamp(0.0, 1.0) * n_sub_1).min(n_sub_1);
-        let z = (b.clamp(0.0, 1.0) * n_sub_1).min(n_sub_1);
+        let r_in = if r.is_finite() { r } else { 0.0 };
+        let g_in = if g.is_finite() { g } else { 0.0 };
+        let b_in = if b.is_finite() { b } else { 0.0 };
+
+        let span_r = (self.domain_max[0] - self.domain_min[0]).max(1e-6);
+        let span_g = (self.domain_max[1] - self.domain_min[1]).max(1e-6);
+        let span_b = (self.domain_max[2] - self.domain_min[2]).max(1e-6);
+
+        let nr = ((r_in - self.domain_min[0]) / span_r).clamp(0.0, 1.0);
+        let ng = ((g_in - self.domain_min[1]) / span_g).clamp(0.0, 1.0);
+        let nb = ((b_in - self.domain_min[2]) / span_b).clamp(0.0, 1.0);
+
+        let x = (nr * n_sub_1).min(n_sub_1);
+        let y = (ng * n_sub_1).min(n_sub_1);
+        let z = (nb * n_sub_1).min(n_sub_1);
 
         let x0 = x.floor() as usize;
         let y0 = y.floor() as usize;
@@ -234,7 +344,7 @@ impl Lut3D {
 
 /// Applies 3D Look-Up Table to an RGBA pixel buffer with variable blend intensity.
 pub fn apply_3d_lut(buffer: &mut [u8], lut: &Lut3D, intensity: f32) {
-    if intensity <= 0.0 {
+    if buffer.len() % 4 != 0 || !intensity.is_finite() || intensity <= 0.0 || !lut.has_valid_table() {
         return;
     }
     let intensity_clamped = intensity.clamp(0.0, 1.0);
