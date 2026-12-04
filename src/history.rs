@@ -4,6 +4,10 @@
 //! WebAssembly linear memory, providing instant O(1) multi-level Undo/Redo
 //! without costly round-trip data serialization to JavaScript.
 
+const MIN_HISTORY_ENTRIES: usize = 2;
+const MAX_HISTORY_ENTRIES: usize = 64;
+const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024; // 256 MB WASM budget
+
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub label: String,
@@ -15,18 +19,31 @@ pub struct HistoryEntry {
     pub mask_enabled: bool,
 }
 
+impl HistoryEntry {
+    fn byte_size(&self) -> usize {
+        self.base_pixels
+            .len()
+            .saturating_add(self.current_pixels.len())
+            .saturating_add(self.mask_pixels.len())
+            .saturating_add(self.label.len())
+    }
+}
+
 pub struct HistoryManager {
     entries: Vec<HistoryEntry>,
     cursor: usize,
     max_entries: usize,
+    max_bytes: usize,
 }
 
 impl HistoryManager {
     pub fn new(max_entries: usize) -> Self {
+        let clamped_max = max_entries.clamp(MIN_HISTORY_ENTRIES, MAX_HISTORY_ENTRIES);
         Self {
-            entries: Vec::with_capacity(max_entries),
+            entries: Vec::with_capacity(clamped_max),
             cursor: 0,
-            max_entries: max_entries.max(2),
+            max_entries: clamped_max,
+            max_bytes: MAX_HISTORY_BYTES,
         }
     }
 
@@ -53,9 +70,24 @@ impl HistoryManager {
             self.entries.truncate(self.cursor + 1);
         }
 
-        // If ring buffer is full, remove oldest entry to prevent memory bloat
-        if self.entries.len() >= self.max_entries {
+        // Enforce entry count cap
+        while self.entries.len() >= self.max_entries {
             self.entries.remove(0);
+        }
+
+        // Enforce memory byte budget while always allowing at least the new active snapshot
+        let new_bytes = base_pixels
+            .len()
+            .saturating_add(current_pixels.len())
+            .saturating_add(mask_pixels.len())
+            .saturating_add(label.len());
+        let mut total_bytes = self
+            .entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.byte_size()));
+        while !self.entries.is_empty() && total_bytes.saturating_add(new_bytes) > self.max_bytes {
+            let removed = self.entries.remove(0);
+            total_bytes = total_bytes.saturating_sub(removed.byte_size());
         }
 
         self.entries.push(HistoryEntry {
@@ -126,18 +158,32 @@ impl HistoryManager {
 
     /// Serializes current history list to a compact JSON string for UI timeline rendering.
     pub fn to_json_summary(&self) -> String {
+        use std::fmt::Write;
         let mut json = String::from("[");
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
                 json.push(',');
             }
             let is_active = i == self.cursor;
-            // Escape any quotes in label
-            let escaped_label = entry.label.replace('\"', "\\\"");
-            json.push_str(&format!(
-                "{{\"index\":{},\"label\":\"{}\",\"active\":{},\"w\":{},\"h\":{}}}",
-                i, escaped_label, is_active, entry.width, entry.height
-            ));
+            let _ = write!(json, "{{\"index\":{},\"label\":\"", i);
+            for ch in entry.label.chars() {
+                match ch {
+                    '\\' => json.push_str("\\\\"),
+                    '"' => json.push_str("\\\""),
+                    '\n' => json.push_str("\\n"),
+                    '\r' => json.push_str("\\r"),
+                    '\t' => json.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        let _ = write!(json, "\\u{:04x}", c as u32);
+                    }
+                    c => json.push(c),
+                }
+            }
+            let _ = write!(
+                json,
+                "\",\"active\":{},\"w\":{},\"h\":{}}}",
+                is_active, entry.width, entry.height
+            );
         }
         json.push(']');
         json

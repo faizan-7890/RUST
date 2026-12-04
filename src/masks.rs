@@ -12,23 +12,57 @@ pub fn draw_brush_point(
     opacity: f32,
     erase: bool,
 ) {
-    if radius <= 0.0 || opacity <= 0.0 {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(expected_len) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    if mask.len() < expected_len {
+        return;
+    }
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !radius.is_finite()
+        || !feather.is_finite()
+        || !opacity.is_finite()
+        || radius <= 0.0
+        || opacity <= 0.0
+    {
         return;
     }
 
-    let r_int = radius.ceil() as i32;
-    let min_x = (cx.floor() as i32 - r_int).max(0).min(width as i32 - 1) as u32;
-    let max_x = (cx.ceil() as i32 + r_int).max(0).min(width as i32 - 1) as u32;
-    let min_y = (cy.floor() as i32 - r_int).max(0).min(height as i32 - 1) as u32;
-    let max_y = (cy.ceil() as i32 + r_int).max(0).min(height as i32 - 1) as u32;
+    let opacity = opacity.clamp(0.0, 1.0);
+    let w_i64 = width as i64;
+    let h_i64 = height as i64;
+
+    let min_x_f = (cx - radius).floor();
+    let max_x_f = (cx + radius).ceil();
+    let min_y_f = (cy - radius).floor();
+    let max_y_f = (cy + radius).ceil();
+
+    if max_x_f < 0.0 || max_y_f < 0.0 || min_x_f >= width as f32 || min_y_f >= height as f32 {
+        return;
+    }
+
+    let min_x = (min_x_f.max(0.0) as i64).min(w_i64 - 1) as u32;
+    let max_x = (max_x_f.min((w_i64 - 1) as f32) as i64).max(0) as u32;
+    let min_y = (min_y_f.max(0.0) as i64).min(h_i64 - 1) as u32;
+    let max_y = (max_y_f.min((h_i64 - 1) as f32) as i64).max(0) as u32;
+
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
 
     let feather_clamped = feather.clamp(0.01, 0.99);
     let inner_radius = radius * (1.0 - feather_clamped);
     let feather_range = radius - inner_radius;
+    let w_usize = width as usize;
 
     for y in min_y..=max_y {
         let dy = y as f32 - cy;
         let dy_sq = dy * dy;
+        let row_off = (y as usize) * w_usize;
 
         for x in min_x..=max_x {
             let dx = x as f32 - cx;
@@ -43,8 +77,11 @@ pub fn draw_brush_point(
                     (1.0 + (std::f32::consts::PI * t).cos()) * 0.5
                 };
 
-                let delta = ((255.0 * opacity * falloff).round() as i32).clamp(1, 255) as u8;
-                let idx = (y * width + x) as usize;
+                let delta = ((255.0 * opacity * falloff).round() as i32).clamp(0, 255) as u8;
+                if delta == 0 {
+                    continue;
+                }
+                let idx = row_off + (x as usize);
 
                 if erase {
                     mask[idx] = mask[idx].saturating_sub(delta);
@@ -70,13 +107,32 @@ pub fn draw_brush_line(
     opacity: f32,
     erase: bool,
 ) {
+    if width == 0
+        || height == 0
+        || !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || !radius.is_finite()
+        || !feather.is_finite()
+        || !opacity.is_finite()
+        || radius <= 0.0
+        || opacity <= 0.0
+    {
+        return;
+    }
+
     let dx = x1 - x0;
     let dy = y1 - y0;
-    let dist = (dx * dx + dy * dy).sqrt();
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() {
+        return;
+    }
 
-    // Spacing between stamps: 25% of radius
+    // Spacing between stamps: 25% of radius, capped to prevent excessive work on extreme coordinates
     let step_size = (radius * 0.25).max(1.0);
-    let steps = (dist / step_size).ceil() as usize;
+    let max_steps = (width.max(height) as usize).saturating_mul(4).clamp(1, 16_384);
+    let steps = ((dist / step_size).ceil() as usize).min(max_steps);
 
     if steps <= 1 {
         draw_brush_point(mask, width, height, x1, y1, radius, feather, opacity, erase);
@@ -111,6 +167,9 @@ pub fn fill_mask(mask: &mut [u8], val: u8) {
 /// Blends filtered working pixels with original base pixels using the 8-bit alpha mask:
 /// Result = (Mask * Filtered + (255 - Mask) * Base) / 255
 pub fn composite_with_mask(current: &mut [u8], base: &[u8], mask: &[u8]) {
+    if current.len() % 4 != 0 || current.len() != base.len() || mask.len() != current.len() / 4 {
+        return;
+    }
     for (chunk_curr, (chunk_base, &m)) in current
         .chunks_exact_mut(4)
         .zip(base.chunks_exact(4).zip(mask.iter()))

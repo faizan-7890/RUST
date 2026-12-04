@@ -1,15 +1,19 @@
 import { Router } from "express";
-import { ensureUserRecord, query } from "../db/pool.js";
+import { ensureUserRecord, query, withTransaction } from "../db/pool.js";
 import { requireAuth } from "../middleware/auth.js";
 import {
   createProjectSchema,
   createSnapshotSchema,
+  isSafeUserStoragePath,
+  parsePagination,
   updateProjectSchema,
   validateBody,
+  validateUuidParam,
 } from "../validation/schemas.js";
 
 const router = Router();
 router.use(requireAuth);
+router.param("id", validateUuidParam("id"));
 
 const PROJECT_COLUMNS = `
   id, owner_uid AS "ownerUid", name, width, height,
@@ -24,16 +28,47 @@ const PROJECT_COLUMNS = `
   updated_at AS "updatedAt"
 `;
 
+function validateProjectStoragePaths(uid, { sourceStoragePath, maskStoragePath }) {
+  const userPrefix = `users/${uid}/projects/`;
+  if (
+    sourceStoragePath !== undefined &&
+    !isSafeUserStoragePath(sourceStoragePath, uid, "projects")
+  ) {
+    return `sourceStoragePath must be a valid path under ${userPrefix}`;
+  }
+  if (
+    maskStoragePath !== undefined &&
+    maskStoragePath !== null &&
+    !isSafeUserStoragePath(maskStoragePath, uid, "projects")
+  ) {
+    return `maskStoragePath must be a valid path under ${userPrefix}`;
+  }
+  return null;
+}
+
+async function isLutAccessible(lutId, uid, executor) {
+  const { rows } = await executor.query(
+    `SELECT id FROM custom_luts
+     WHERE id = $1 AND (owner_uid = $2 OR is_public = TRUE)`,
+    [lutId, uid]
+  );
+  return rows.length > 0;
+}
+
 /** GET /v1/projects — list projects owned by authenticated user */
 router.get("/", async (req, res, next) => {
   try {
+    const page = parsePagination(req.query, { defaultLimit: 100, maxLimit: 100 });
+    if (!page.success) {
+      return res.status(400).json({ error: page.error });
+    }
     const { rows } = await query(
       `SELECT ${PROJECT_COLUMNS}
        FROM projects
        WHERE owner_uid = $1
        ORDER BY updated_at DESC
-       LIMIT 100`,
-      [req.user.uid]
+       LIMIT $2 OFFSET $3`,
+      [req.user.uid, page.limit, page.offset]
     );
     res.json({ projects: rows });
   } catch (err) {
@@ -62,42 +97,51 @@ router.get("/:id", async (req, res, next) => {
 /** POST /v1/projects — create a new project */
 router.post("/", validateBody(createProjectSchema), async (req, res, next) => {
   try {
-    await ensureUserRecord(req.user);
     const p = req.validated;
-    const userPrefix = `users/${req.user.uid}/projects/`;
-    if (!p.sourceStoragePath.startsWith(userPrefix)) {
-      return res.status(403).json({
-        error: `sourceStoragePath must reside under ${userPrefix}`,
-      });
+    const pathError = validateProjectStoragePaths(req.user.uid, p);
+    if (pathError) {
+      return res.status(403).json({ error: pathError });
     }
-    if (p.maskStoragePath && !p.maskStoragePath.startsWith(userPrefix)) {
-      return res.status(403).json({
-        error: `maskStoragePath must reside under ${userPrefix}`,
-      });
+
+    const outcome = await withTransaction(async (client) => {
+      if (p.activeLutId !== undefined && p.activeLutId !== null) {
+        const accessible = await isLutAccessible(p.activeLutId, req.user.uid, client);
+        if (!accessible) {
+          return { errorStatus: 400, errorMessage: "Invalid or inaccessible activeLutId" };
+        }
+      }
+
+      await ensureUserRecord(req.user, client);
+
+      const { rows } = await client.query(
+        `INSERT INTO projects (
+           owner_uid, name, width, height, source_storage_path,
+           mask_storage_path, mask_enabled, active_lut_id,
+           filter_state, tone_curves, is_public
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11)
+         RETURNING ${PROJECT_COLUMNS}`,
+        [
+          req.user.uid,
+          p.name,
+          p.width,
+          p.height,
+          p.sourceStoragePath,
+          p.maskStoragePath ?? null,
+          p.maskEnabled,
+          p.activeLutId ?? null,
+          JSON.stringify(p.filterState ?? {}),
+          JSON.stringify(p.toneCurves ?? {}),
+          p.isPublic,
+        ]
+      );
+      return { project: rows[0] };
+    });
+
+    if (outcome.errorStatus) {
+      return res.status(outcome.errorStatus).json({ error: outcome.errorMessage });
     }
-    const { rows } = await query(
-      `INSERT INTO projects (
-         owner_uid, name, width, height, source_storage_path,
-         mask_storage_path, mask_enabled, active_lut_id,
-         filter_state, tone_curves, is_public
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11)
-       RETURNING ${PROJECT_COLUMNS}`,
-      [
-        req.user.uid,
-        p.name,
-        p.width,
-        p.height,
-        p.sourceStoragePath,
-        p.maskStoragePath ?? null,
-        p.maskEnabled,
-        p.activeLutId ?? null,
-        JSON.stringify(p.filterState ?? {}),
-        JSON.stringify(p.toneCurves ?? {}),
-        p.isPublic,
-      ]
-    );
-    res.status(201).json({ project: rows[0] });
+    res.status(201).json({ project: outcome.project });
   } catch (err) {
     next(err);
   }
@@ -107,39 +151,63 @@ router.post("/", validateBody(createProjectSchema), async (req, res, next) => {
 router.patch("/:id", validateBody(updateProjectSchema), async (req, res, next) => {
   try {
     const p = req.validated;
-    const { rows } = await query(
-      `UPDATE projects SET
-         name                = COALESCE($3, name),
-         width               = COALESCE($4, width),
-         height              = COALESCE($5, height),
-         source_storage_path = COALESCE($6, source_storage_path),
-         mask_storage_path   = COALESCE($7, mask_storage_path),
-         mask_enabled        = COALESCE($8, mask_enabled),
-         active_lut_id       = COALESCE($9, active_lut_id),
-         filter_state        = COALESCE($10::jsonb, filter_state),
-         tone_curves         = COALESCE($11::jsonb, tone_curves),
-         is_public           = COALESCE($12, is_public)
-       WHERE id = $1 AND owner_uid = $2
-       RETURNING ${PROJECT_COLUMNS}`,
-      [
-        req.params.id,
-        req.user.uid,
-        p.name ?? null,
-        p.width ?? null,
-        p.height ?? null,
-        p.sourceStoragePath ?? null,
-        p.maskStoragePath ?? null,
-        p.maskEnabled ?? null,
-        p.activeLutId ?? null,
-        p.filterState ? JSON.stringify(p.filterState) : null,
-        p.toneCurves ? JSON.stringify(p.toneCurves) : null,
-        p.isPublic ?? null,
-      ]
-    );
-    if (!rows.length) {
-      return res.status(404).json({ error: "Project not found" });
+    const pathError = validateProjectStoragePaths(req.user.uid, p);
+    if (pathError) {
+      return res.status(403).json({ error: pathError });
     }
-    res.json({ project: rows[0] });
+
+    const hasMaskStoragePath = p.maskStoragePath !== undefined;
+    const hasActiveLutId = p.activeLutId !== undefined;
+
+    const outcome = await withTransaction(async (client) => {
+      if (hasActiveLutId && p.activeLutId !== null) {
+        const accessible = await isLutAccessible(p.activeLutId, req.user.uid, client);
+        if (!accessible) {
+          return { errorStatus: 400, errorMessage: "Invalid or inaccessible activeLutId" };
+        }
+      }
+
+      const { rows } = await client.query(
+        `UPDATE projects SET
+           name                = COALESCE($3, name),
+           width               = COALESCE($4, width),
+           height              = COALESCE($5, height),
+           source_storage_path = COALESCE($6, source_storage_path),
+           mask_storage_path   = CASE WHEN $13::boolean THEN $7 ELSE mask_storage_path END,
+           mask_enabled        = COALESCE($8, mask_enabled),
+           active_lut_id       = CASE WHEN $14::boolean THEN $9 ELSE active_lut_id END,
+           filter_state        = COALESCE($10::jsonb, filter_state),
+           tone_curves         = COALESCE($11::jsonb, tone_curves),
+           is_public           = COALESCE($12, is_public)
+         WHERE id = $1 AND owner_uid = $2
+         RETURNING ${PROJECT_COLUMNS}`,
+        [
+          req.params.id,
+          req.user.uid,
+          p.name ?? null,
+          p.width ?? null,
+          p.height ?? null,
+          p.sourceStoragePath ?? null,
+          p.maskStoragePath ?? null,
+          p.maskEnabled ?? null,
+          p.activeLutId ?? null,
+          p.filterState ? JSON.stringify(p.filterState) : null,
+          p.toneCurves ? JSON.stringify(p.toneCurves) : null,
+          p.isPublic ?? null,
+          hasMaskStoragePath,
+          hasActiveLutId,
+        ]
+      );
+      if (!rows.length) {
+        return { errorStatus: 404, errorMessage: "Project not found" };
+      }
+      return { project: rows[0] };
+    });
+
+    if (outcome.errorStatus) {
+      return res.status(outcome.errorStatus).json({ error: outcome.errorMessage });
+    }
+    res.json({ project: outcome.project });
   } catch (err) {
     next(err);
   }
@@ -164,6 +232,10 @@ router.delete("/:id", async (req, res, next) => {
 /** GET /v1/projects/:id/snapshots — list cloud history snapshots for a project */
 router.get("/:id/snapshots", async (req, res, next) => {
   try {
+    const page = parsePagination(req.query, { defaultLimit: 50, maxLimit: 100 });
+    if (!page.success) {
+      return res.status(400).json({ error: page.error });
+    }
     const { rows } = await query(
       `SELECT s.id, s.project_id AS "projectId", s.cursor_index AS "cursorIndex",
               s.label, s.filter_state AS "filterState", s.tone_curves AS "toneCurves",
@@ -172,8 +244,8 @@ router.get("/:id/snapshots", async (req, res, next) => {
        JOIN projects p ON p.id = s.project_id
        WHERE s.project_id = $1 AND (p.owner_uid = $2 OR p.is_public = TRUE)
        ORDER BY s.cursor_index ASC, s.created_at DESC
-       LIMIT 50`,
-      [req.params.id, req.user.uid]
+       LIMIT $3 OFFSET $4`,
+      [req.params.id, req.user.uid, page.limit, page.offset]
     );
     res.json({ snapshots: rows });
   } catch (err) {
@@ -184,25 +256,27 @@ router.get("/:id/snapshots", async (req, res, next) => {
 /** POST /v1/projects/:id/snapshots — record a cloud history snapshot */
 router.post("/:id/snapshots", validateBody(createSnapshotSchema), async (req, res, next) => {
   try {
-    const owned = await query(
-      `SELECT id FROM projects WHERE id = $1 AND owner_uid = $2`,
-      [req.params.id, req.user.uid]
-    );
-    if (!owned.rows.length) {
-      return res.status(404).json({ error: "Project not found" });
+    const s = req.validated;
+    const pathError = validateProjectStoragePaths(req.user.uid, {
+      maskStoragePath: s.maskStoragePath,
+    });
+    if (pathError) {
+      return res.status(403).json({ error: pathError });
     }
 
-    const s = req.validated;
     const { rows } = await query(
       `INSERT INTO project_snapshots (
          project_id, cursor_index, label, filter_state, tone_curves, mask_storage_path
        )
-       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6)
+       SELECT p.id, $3, $4, $5::jsonb, $6::jsonb, $7
+       FROM projects p
+       WHERE p.id = $1 AND p.owner_uid = $2
        RETURNING id, project_id AS "projectId", cursor_index AS "cursorIndex",
                  label, filter_state AS "filterState", tone_curves AS "toneCurves",
                  mask_storage_path AS "maskStoragePath", created_at AS "createdAt"`,
       [
         req.params.id,
+        req.user.uid,
         s.cursorIndex,
         s.label,
         JSON.stringify(s.filterState),
@@ -210,6 +284,9 @@ router.post("/:id/snapshots", validateBody(createSnapshotSchema), async (req, re
         s.maskStoragePath ?? null,
       ]
     );
+    if (!rows.length) {
+      return res.status(404).json({ error: "Project not found" });
+    }
     res.status(201).json({ snapshot: rows[0] });
   } catch (err) {
     next(err);

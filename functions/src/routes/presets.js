@@ -1,9 +1,15 @@
 import { Router } from "express";
 import { ensureUserRecord, query } from "../db/pool.js";
 import { optionalAuth, requireAuth } from "../middleware/auth.js";
-import { createPresetSchema, validateBody } from "../validation/schemas.js";
+import {
+  createPresetSchema,
+  parsePagination,
+  validateBody,
+  validateUuidParam,
+} from "../validation/schemas.js";
 
 const router = Router();
+router.param("id", validateUuidParam("id"));
 
 const PRESET_COLUMNS = `
   id, owner_uid AS "ownerUid", name, description,
@@ -15,14 +21,19 @@ const PRESET_COLUMNS = `
 `;
 
 /** GET /v1/presets/public — browse shared community presets */
-router.get("/public", optionalAuth, async (_req, res, next) => {
+router.get("/public", optionalAuth, async (req, res, next) => {
   try {
+    const page = parsePagination(req.query, { defaultLimit: 50, maxLimit: 100 });
+    if (!page.success) {
+      return res.status(400).json({ error: page.error });
+    }
     const { rows } = await query(
       `SELECT ${PRESET_COLUMNS}
        FROM presets
        WHERE is_public = TRUE
        ORDER BY created_at DESC
-       LIMIT 50`
+       LIMIT $1 OFFSET $2`,
+      [page.limit, page.offset]
     );
     res.json({ presets: rows });
   } catch (err) {
@@ -33,13 +44,17 @@ router.get("/public", optionalAuth, async (_req, res, next) => {
 /** GET /v1/presets — list authenticated user's saved presets */
 router.get("/", requireAuth, async (req, res, next) => {
   try {
+    const page = parsePagination(req.query, { defaultLimit: 100, maxLimit: 100 });
+    if (!page.success) {
+      return res.status(400).json({ error: page.error });
+    }
     const { rows } = await query(
       `SELECT ${PRESET_COLUMNS}
        FROM presets
        WHERE owner_uid = $1
        ORDER BY updated_at DESC
-       LIMIT 100`,
-      [req.user.uid]
+       LIMIT $2 OFFSET $3`,
+      [req.user.uid, page.limit, page.offset]
     );
     res.json({ presets: rows });
   } catch (err) {

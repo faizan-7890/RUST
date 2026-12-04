@@ -1,7 +1,32 @@
 //! Geometric transformations: Flipping, Rotations.
 
+#[inline]
+fn expected_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+}
+
+#[inline]
+fn expected_mask_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize).checked_mul(height as usize)
+}
+
 /// Flips an RGBA image horizontally in-place.
 pub fn flip_horizontal(buffer: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_rgba_len(width, height) else {
+        return;
+    };
+    if buffer.len() < expected {
+        return;
+    }
+
     let w = width as usize;
     let h = height as usize;
 
@@ -20,6 +45,13 @@ pub fn flip_horizontal(buffer: &mut [u8], width: u32, height: u32) {
 
 /// Flips an RGBA image vertically in-place.
 pub fn flip_vertical(buffer: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_rgba_len(width, height) else {
+        return;
+    };
+    if buffer.len() < expected {
+        return;
+    }
+
     let w = width as usize;
     let h = height as usize;
     let row_bytes = w * 4;
@@ -37,6 +69,13 @@ pub fn flip_vertical(buffer: &mut [u8], width: u32, height: u32) {
 /// Rotates image 90 degrees clockwise.
 /// Note: Output image dimensions are (height, width).
 pub fn rotate_90_cw(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_rgba_len(width, height) else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+
     let w = width as usize;
     let h = height as usize;
 
@@ -53,10 +92,12 @@ pub fn rotate_90_cw(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
 
 /// Rotates image 180 degrees in-place.
 pub fn rotate_180(buffer: &mut [u8]) {
-    buffer.reverse();
-    // buffer.reverse() reverses byte order [A, B, G, R] instead of RGBA pixels,
+    let valid_len = buffer.len() - (buffer.len() % 4);
+    let buf = &mut buffer[..valid_len];
+    buf.reverse();
+    // buf.reverse() reverses byte order [A, B, G, R] instead of RGBA pixels,
     // so we re-swap back each 4-byte chunk
-    for chunk in buffer.chunks_exact_mut(4) {
+    for chunk in buf.chunks_exact_mut(4) {
         chunk.swap(0, 3);
         chunk.swap(1, 2);
     }
@@ -65,6 +106,13 @@ pub fn rotate_180(buffer: &mut [u8]) {
 /// Rotates image 270 degrees clockwise (90 deg counter-clockwise).
 /// Note: Output image dimensions are (height, width).
 pub fn rotate_270_cw(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_rgba_len(width, height) else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+
     let w = width as usize;
     let h = height as usize;
 
@@ -75,6 +123,83 @@ pub fn rotate_270_cw(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
             let dst_idx = ((w - 1 - x) * h + y) * 4;
 
             dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+        }
+    }
+}
+
+/// Flips a 1-channel 8-bit mask horizontally in-place.
+pub fn flip_horizontal_mask(mask: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_mask_len(width, height) else {
+        return;
+    };
+    if mask.len() < expected {
+        return;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        mask[y * w..(y + 1) * w].reverse();
+    }
+}
+
+/// Flips a 1-channel 8-bit mask vertically in-place.
+pub fn flip_vertical_mask(mask: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_mask_len(width, height) else {
+        return;
+    };
+    if mask.len() < expected {
+        return;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..(h / 2) {
+        let top_start = y * w;
+        let bot_start = (h - 1 - y) * w;
+        for x in 0..w {
+            mask.swap(top_start + x, bot_start + x);
+        }
+    }
+}
+
+/// Rotates a 1-channel 8-bit mask 90 degrees clockwise.
+pub fn rotate_90_cw_mask(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_mask_len(width, height) else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        for x in 0..w {
+            dst[x * h + (h - 1 - y)] = src[y * w + x];
+        }
+    }
+}
+
+/// Rotates a 1-channel 8-bit mask 180 degrees in-place.
+pub fn rotate_180_mask(mask: &mut [u8]) {
+    mask.reverse();
+}
+
+/// Rotates a 1-channel 8-bit mask 270 degrees clockwise.
+pub fn rotate_270_cw_mask(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
+    let Some(expected) = expected_mask_len(width, height) else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        for x in 0..w {
+            dst[(w - 1 - x) * h + y] = src[y * w + x];
         }
     }
 }

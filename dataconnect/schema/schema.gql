@@ -1,8 +1,8 @@
 # Firebase Data Connect PostgreSQL Schema for Rust + Wasm Image Studio
 
-type User @table(name: "users") {
+type User @table(name: "users", key: "uid") {
   uid: String! @col(name: "uid") @default(expr: "auth.uid")
-  email: String @col(name: "email")
+  email: String @col(name: "email") @unique
   displayName: String @col(name: "display_name")
   photoUrl: String @col(name: "photo_url")
   createdAt: Timestamp! @col(name: "created_at") @default(expr: "request.time")
@@ -33,6 +33,8 @@ type Project @table(name: "projects") {
   maskEnabled: Boolean! @col(name: "mask_enabled") @default(value: false)
   activeLut: CustomLut @ref(fields: "activeLutId", references: "id")
   activeLutId: UUID @col(name: "active_lut_id")
+  # JSONB defaults ('{}'::jsonb) are enforced at the PostgreSQL layer in db/migrations/001_init.sql;
+  # Data Connect @default does not support SQL jsonb literals on Any!, so mutations supply explicit objects.
   filterState: Any! @col(name: "filter_state")
   toneCurves: Any! @col(name: "tone_curves")
   isPublic: Boolean! @col(name: "is_public") @default(value: false)
@@ -46,6 +48,8 @@ type ProjectSnapshot @table(name: "project_snapshots") {
   projectId: UUID! @col(name: "project_id")
   cursorIndex: Int! @col(name: "cursor_index")
   label: String! @col(name: "label")
+  # JSONB defaults ('{}'::jsonb) are enforced at the PostgreSQL layer in db/migrations/001_init.sql;
+  # Data Connect @default does not support SQL jsonb literals on Any!, so mutations supply explicit objects.
   filterState: Any! @col(name: "filter_state")
   toneCurves: Any! @col(name: "tone_curves")
   maskStoragePath: String @col(name: "mask_storage_path")
@@ -58,6 +62,8 @@ type Preset @table(name: "presets") {
   ownerUid: String! @col(name: "owner_uid")
   name: String! @col(name: "name")
   description: String @col(name: "description")
+  # JSONB defaults ('{}'::jsonb) are enforced at the PostgreSQL layer in db/migrations/001_init.sql;
+  # Data Connect @default does not support SQL jsonb literals on Any!, so mutations supply explicit objects.
   filterState: Any! @col(name: "filter_state")
   toneCurves: Any! @col(name: "tone_curves")
   isPublic: Boolean! @col(name: "is_public") @default(value: false)
