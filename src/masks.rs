@@ -192,3 +192,137 @@ pub fn composite_with_mask(current: &mut [u8], base: &[u8], mask: &[u8]) {
         }
     }
 }
+
+const RLE_MAGIC: &[u8; 4] = b"RMSK";
+
+/// Compresses an 8-bit alpha mask using PackBits-style run-length encoding.
+///
+/// Format:
+/// - 4-byte magic `"RMSK"`
+/// - 4-byte little-endian `u32` uncompressed byte length
+/// - Tagged packets:
+///   - `0x80 | (run - 2)` (`run` in `2..=129`) followed by 1 repeated byte
+///   - `(lit_len - 1)` (`lit_len` in `1..=128`) followed by `lit_len` literal bytes
+pub fn compress_mask_rle(mask: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + (mask.len() / 8).min(65_536));
+    out.extend_from_slice(RLE_MAGIC);
+    let len_u32 = u32::try_from(mask.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len_u32.to_le_bytes());
+
+    let mut i = 0;
+    while i < mask.len() {
+        let byte = mask[i];
+        let mut run = 1usize;
+        while i + run < mask.len() && run < 129 && mask[i + run] == byte {
+            run += 1;
+        }
+
+        if run >= 2 {
+            out.push(0x80 | ((run - 2) as u8));
+            out.push(byte);
+            i += run;
+        } else {
+            let lit_start = i;
+            let mut lit_len = 1usize;
+            while i + lit_len < mask.len() && lit_len < 128 {
+                let next_pos = i + lit_len;
+                if next_pos + 1 < mask.len() && mask[next_pos] == mask[next_pos + 1] {
+                    break;
+                }
+                lit_len += 1;
+            }
+            out.push((lit_len - 1) as u8);
+            out.extend_from_slice(&mask[lit_start..lit_start + lit_len]);
+            i += lit_len;
+        }
+    }
+    out
+}
+
+/// Decompresses an `"RMSK"` RLE-encoded mask buffer, validating exact expected length.
+pub fn decompress_mask_rle(encoded: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if encoded.len() < 8 {
+        return Err("Mask RLE payload is too short".to_string());
+    }
+    if &encoded[0..4] != RLE_MAGIC {
+        return Err("Invalid mask RLE magic header".to_string());
+    }
+    let declared_len = u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]) as usize;
+    if declared_len != expected_len {
+        return Err(format!(
+            "Mask RLE length mismatch: expected {expected_len}, got {declared_len}"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 8;
+    while i < encoded.len() {
+        let tag = encoded[i];
+        i += 1;
+        if tag & 0x80 != 0 {
+            if i >= encoded.len() {
+                return Err("Truncated RLE repeat packet".to_string());
+            }
+            let count = ((tag & 0x7F) as usize) + 2;
+            let val = encoded[i];
+            i += 1;
+            if out.len().saturating_add(count) > expected_len {
+                return Err("Mask RLE output exceeds expected length".to_string());
+            }
+            out.resize(out.len() + count, val);
+        } else {
+            let count = (tag as usize) + 1;
+            if i.saturating_add(count) > encoded.len() {
+                return Err("Truncated RLE literal packet".to_string());
+            }
+            if out.len().saturating_add(count) > expected_len {
+                return Err("Mask RLE output exceeds expected length".to_string());
+            }
+            out.extend_from_slice(&encoded[i..i + count]);
+            i += count;
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(format!(
+            "Incomplete mask RLE stream: decoded {} of {} bytes",
+            out.len(),
+            expected_len
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mask_rle_round_trip_sparse_and_mixed() {
+        let mut sparse = vec![0u8; 4096];
+        for i in 500..650 {
+            sparse[i] = (i % 251) as u8;
+        }
+        sparse[1000..1500].fill(255);
+        let encoded = compress_mask_rle(&sparse);
+        assert!(encoded.len() < sparse.len() / 5);
+        let decoded = decompress_mask_rle(&encoded, sparse.len()).expect("valid RLE");
+        assert_eq!(decoded, sparse);
+    }
+
+    #[test]
+    fn test_mask_rle_rejects_corrupt_or_mismatched() {
+        let encoded = compress_mask_rle(&[0, 0, 255, 128]);
+        assert!(decompress_mask_rle(&encoded, 5).is_err());
+        assert!(decompress_mask_rle(b"BAD!", 4).is_err());
+        assert!(decompress_mask_rle(&encoded[..encoded.len() - 1], 4).is_err());
+    }
+
+    #[test]
+    fn test_draw_brush_zero_dims_safe() {
+        let mut mask = vec![0u8; 4];
+        draw_brush_point(&mut mask, 0, 10, 5.0, 5.0, 10.0, 0.5, 1.0, false);
+        draw_brush_point(&mut mask, 10, 0, 5.0, 5.0, 10.0, 0.5, 1.0, false);
+        assert_eq!(mask, vec![0u8; 4]);
+    }
+}

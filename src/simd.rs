@@ -124,43 +124,37 @@ pub fn simd_apply_grayscale(buffer: &mut [u8]) {
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
+        let weights = i16x8(77, 150, 29, 0, 77, 150, 29, 0);
+        let rgb_mask_u8 = u8x16(
+            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00,
+        );
+        // Pick luminance bytes (0, 2, 4, 6) into RGB lanes; index >= 16 zeros Alpha before bitselect.
+        let lum_swizzle = u8x16(0, 0, 0, 128, 2, 2, 2, 128, 4, 4, 4, 128, 6, 6, 6, 128);
+
         let mut chunks = buffer.chunks_exact_mut(16);
         for chunk in chunks.by_ref() {
             // SAFETY: chunks_exact_mut(16) guarantees 16 readable/writable bytes; v128_load/store accept unaligned pointers.
             let v = unsafe { v128_load(chunk.as_ptr() as *const v128) };
 
-            // Extend 16x u8 to 8x i16 for 2 pixels each pass
             let low = i16x8_extend_low_u8x16(v);
             let high = i16x8_extend_high_u8x16(v);
 
-            // Pixel 0 & Pixel 1 (low)
-            let r0 = i16x8_extract_lane::<0>(low) as i32;
-            let g0 = i16x8_extract_lane::<1>(low) as i32;
-            let b0 = i16x8_extract_lane::<2>(low) as i32;
-            let lum0 = ((r0 * 77 + g0 * 150 + b0 * 29) >> 8) as u8;
+            let dot_low = i32x4_dot_i16x8(low, weights);
+            let sum_low = i32x4_add(dot_low, i32x4_shuffle::<1, 0, 3, 2>(dot_low, dot_low));
+            let lum_low = i32x4_shr(sum_low, 8);
 
-            let r1 = i16x8_extract_lane::<4>(low) as i32;
-            let g1 = i16x8_extract_lane::<5>(low) as i32;
-            let b1 = i16x8_extract_lane::<6>(low) as i32;
-            let lum1 = ((r1 * 77 + g1 * 150 + b1 * 29) >> 8) as u8;
+            let dot_high = i32x4_dot_i16x8(high, weights);
+            let sum_high = i32x4_add(dot_high, i32x4_shuffle::<1, 0, 3, 2>(dot_high, dot_high));
+            let lum_high = i32x4_shr(sum_high, 8);
 
-            // Pixel 2 & Pixel 3 (high)
-            let r2 = i16x8_extract_lane::<0>(high) as i32;
-            let g2 = i16x8_extract_lane::<1>(high) as i32;
-            let b2 = i16x8_extract_lane::<2>(high) as i32;
-            let lum2 = ((r2 * 77 + g2 * 150 + b2 * 29) >> 8) as u8;
+            let lums_i16 = i16x8_narrow_i32x4(lum_low, lum_high);
+            let lums_u8 = u8x16_narrow_i16x8(lums_i16, lums_i16);
+            let gray_rgb = u8x16_swizzle(lums_u8, lum_swizzle);
+            let gray_vec = v128_bitselect(gray_rgb, v, rgb_mask_u8);
 
-            let r3 = i16x8_extract_lane::<4>(high) as i32;
-            let g3 = i16x8_extract_lane::<5>(high) as i32;
-            let b3 = i16x8_extract_lane::<6>(high) as i32;
-            let lum3 = ((r3 * 77 + g3 * 150 + b3 * 29) >> 8) as u8;
-
-            let gray_vec = u8x16(
-                lum0, lum0, lum0, chunk[3],
-                lum1, lum1, lum1, chunk[7],
-                lum2, lum2, lum2, chunk[11],
-                lum3, lum3, lum3, chunk[15],
-            );
             // SAFETY: chunk is 16 writable bytes.
             unsafe {
                 v128_store(chunk.as_mut_ptr() as *mut v128, gray_vec);
@@ -179,7 +173,7 @@ pub fn simd_apply_grayscale(buffer: &mut [u8]) {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         for chunk in buffer.chunks_exact_mut(4) {
-            let gray = (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as u8;
+            let gray = ((chunk[0] as i32 * 77 + chunk[1] as i32 * 150 + chunk[2] as i32 * 29) >> 8) as u8;
             chunk[0] = gray;
             chunk[1] = gray;
             chunk[2] = gray;
@@ -435,6 +429,46 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
                 chunk_curr[2] = ((m_u32 * chunk_curr[2] as u32 + inv_m * chunk_base[2] as u32 + 127) / 255) as u8;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simd_grayscale_preserves_alpha() {
+        let mut buf = vec![100, 150, 200, 180, 10, 20, 30, 0, 255, 255, 255, 255, 0, 0, 0, 42, 60, 120, 180, 99];
+        simd_apply_grayscale(&mut buf);
+        assert_eq!(buf[3], 180);
+        assert_eq!(buf[7], 0);
+        assert_eq!(buf[11], 255);
+        assert_eq!(buf[15], 42);
+        assert_eq!(buf[19], 99);
+        assert_eq!(buf[0], buf[1]);
+        assert_eq!(buf[1], buf[2]);
+    }
+
+    #[test]
+    fn test_simd_mask_composite_alpha_and_bright_pixels() {
+        let mut curr = vec![255, 240, 200, 255, 255, 255, 255, 128, 200, 100, 50, 200, 0, 0, 0, 255, 250, 250, 250, 77];
+        let base = vec![10, 20, 30, 255, 255, 255, 255, 255, 0, 0, 0, 255, 200, 150, 100, 255, 10, 10, 10, 255];
+        let mask = vec![0, 255, 128, 0, 200];
+        simd_mask_composite(&mut curr, &base, &mask);
+        assert_eq!(&curr[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&curr[4..8], &[255, 255, 255, 128]);
+        assert_eq!(curr[11], 200);
+        assert_eq!(curr[19], 77);
+    }
+
+    #[test]
+    fn test_simd_brightness_non_finite_noop() {
+        let orig = vec![10, 20, 30, 255];
+        let mut buf = orig.clone();
+        simd_apply_brightness(&mut buf, f32::NAN);
+        assert_eq!(buf, orig);
+        simd_apply_brightness(&mut buf, f32::NEG_INFINITY);
+        assert_eq!(buf, orig);
     }
 }
 
