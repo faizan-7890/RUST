@@ -138,6 +138,48 @@
           </div>
         </div>
 
+        <!-- Cloud Sync & Firebase Auth -->
+        <div class="sidebar-group" id="cloudGroup">
+          <div class="flex-between">
+            <h3 class="group-heading no-border">☁️ Cloud Account &amp; Sync</h3>
+            <span class="badge-micro" id="cloudStatusBadge">Offline</span>
+          </div>
+
+          <div id="cloudAuthLoggedOut" class="cloud-auth-box">
+            <button class="btn-tool w-full" id="btnGoogleSignIn">🔑 Sign In with Google</button>
+            <div class="cloud-auth-divider"><span>or Email</span></div>
+            <input type="email" id="cloudEmail" class="cloud-input" placeholder="Email address" autocomplete="email">
+            <input type="password" id="cloudPassword" class="cloud-input" placeholder="Password" autocomplete="current-password">
+            <div class="preset-grid">
+              <button class="btn-tool" id="btnEmailSignIn">Sign In</button>
+              <button class="btn-tool" id="btnEmailSignUp">Sign Up</button>
+            </div>
+          </div>
+
+          <div id="cloudAuthLoggedIn" class="cloud-sync-box" style="display: none;">
+            <div class="flex-between cloud-user-row">
+              <span id="cloudUserLabel" class="cloud-user-label">Signed in</span>
+              <button class="btn-micro" id="btnSignOut">Sign Out</button>
+            </div>
+            <input type="text" id="cloudProjectName" class="cloud-input" placeholder="Project or Preset name...">
+            <div class="preset-grid">
+              <button class="btn-tool" id="btnSaveCloudProject">💾 Save Project</button>
+              <button class="btn-tool" id="btnSaveCloudPreset">🎨 Save Preset</button>
+            </div>
+            <div class="flex-between mt-1">
+              <span class="cloud-sublabel">Cloud Projects &amp; Presets</span>
+              <button class="btn-micro" id="btnRefreshCloud">↻ Refresh</button>
+            </div>
+            <div class="history-list" id="cloudItemList">
+              <div class="history-empty text-muted">No cloud items loaded</div>
+            </div>
+          </div>
+
+          <div id="cloudStatusMsg" class="cloud-status-msg text-muted">
+            Configure www/.env.local to enable Firebase Auth &amp; Cloud SQL sync.
+          </div>
+        </div>
+
         <!-- In-Wasm Action History Timeline -->
         <div class="sidebar-group">
           <div class="flex-between">

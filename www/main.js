@@ -1,4 +1,5 @@
 import init, { ImageProcessor, generate_spline_lut, is_simd_available } from "./pkg/wasm_image_processor.js";
+import { initCloudSync } from "./api/cloudUi.js";
 
 // Global Application State
 let wasmModule = null;
@@ -13,6 +14,8 @@ let cachedMaskImageData = null;
 let offscreenTransferred = false;
 let originalImage = null;
 let originalRawData = null;
+let latestMaskBytes = null;
+let latestMaskActive = false;
 
 let canvas = document.getElementById("mainCanvas");
 let ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -316,6 +319,7 @@ function initWorker() {
         transformSplitCanvas(e.data.action, width, height);
         els.imageDimensions.textContent = `${width} × ${height}`;
         if (e.data.mask) {
+          latestMaskBytes = new Uint8Array(e.data.mask);
           renderMaskOverlay(e.data.mask, width, height);
         }
         requestRender();
@@ -326,6 +330,8 @@ function initWorker() {
         els.benchSpeedup.textContent = `${speedup}x vs JS`;
         requestRender();
       } else if (type === "MASK_UPDATED") {
+        latestMaskActive = Boolean(e.data.hasActiveMask);
+        latestMaskBytes = e.data.mask ? new Uint8Array(e.data.mask) : null;
         updateMaskStatus(e.data.hasActiveMask);
         if (e.data.mask) {
           renderMaskOverlay(e.data.mask, e.data.width, e.data.height);
@@ -334,6 +340,8 @@ function initWorker() {
           requestRender();
         }
       } else if (type === "MASK_CLEARED") {
+        latestMaskActive = false;
+        latestMaskBytes = null;
         updateMaskStatus(false);
         if (maskCtx && maskCanvas) maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
         requestRender();
@@ -359,6 +367,8 @@ function initWorker() {
         updateHistoryUI(e.data.canUndo, e.data.canRedo, e.data.count, e.data.cursor, e.data.historyJson);
       } else if (type === "HISTORY_RESTORED") {
         const { width: restW, height: restH, pixels: restPixels, histogram: restHist, hasActiveMask, mask, canUndo, canRedo, count, cursor, historyJson } = e.data;
+        latestMaskActive = Boolean(hasActiveMask);
+        latestMaskBytes = mask ? new Uint8Array(mask) : null;
         if (canvas.width !== restW || canvas.height !== restH) {
           canvas.width = restW;
           canvas.height = restH;
@@ -586,6 +596,8 @@ function applyExportedWorkerState(data) {
   syncProcessorLut(proc);
   proc.set_simd_enabled(state.simdEnabled);
 
+  latestMaskActive = !!maskEnabled;
+  latestMaskBytes = maskBytes ? new Uint8Array(maskBytes) : null;
   updateMaskStatus(!!maskEnabled);
   if (maskBytes) {
     renderMaskOverlay(maskBytes, width, height);
@@ -659,6 +671,8 @@ function setupImage(img) {
     maskCanvas.height = h;
     if (maskCtx) maskCtx.clearRect(0, 0, w, h);
   }
+  latestMaskActive = false;
+  latestMaskBytes = null;
   cachedMaskImageData = null;
   updateMaskStatus(false);
 
@@ -1103,7 +1117,9 @@ function setupEventListeners() {
 
   // Global Keyboard Shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, Cmd+Z, Cmd+Shift+Z)
   window.addEventListener("keydown", (e) => {
-    if (e.target && (e.target.tagName === "INPUT" && e.target.type === "text" || e.target.tagName === "TEXTAREA")) {
+    const tag = e.target?.tagName;
+    const type = e.target?.type;
+    if (tag === "TEXTAREA" || (tag === "INPUT" && ["text", "email", "password", "search"].includes(type))) {
       return;
     }
     const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
@@ -2156,3 +2172,37 @@ function syncControls() {
 // Start application
 setupEventListeners();
 bootstrap();
+initCloudSync({
+  state,
+  curves,
+  resetState,
+  updateAllLuts,
+  syncControls,
+  requestRender,
+  loadImageElement: setupImage,
+  getImageSnapshotData: () => ({
+    rawData: originalRawData,
+    width: canvas.width,
+    height: canvas.height,
+    maskEnabled: state.workerEnabled && workerReady
+      ? latestMaskActive
+      : (mainThreadProcessor ? mainThreadProcessor.is_mask_enabled() : false),
+    maskBytes: state.workerEnabled && workerReady
+      ? latestMaskBytes
+      : (mainThreadProcessor ? mainThreadProcessor.get_mask() : null),
+  }),
+  pushHistoryLabel: (label) => {
+    if (state.workerEnabled && worker && workerReady) {
+      worker.postMessage({ type: "PUSH_HISTORY", payload: { label } });
+    } else if (mainThreadProcessor) {
+      mainThreadProcessor.push_history(label);
+      updateHistoryUI(
+        mainThreadProcessor.can_undo(),
+        mainThreadProcessor.can_redo(),
+        mainThreadProcessor.history_count(),
+        mainThreadProcessor.history_cursor(),
+        mainThreadProcessor.history_json()
+      );
+    }
+  },
+});
