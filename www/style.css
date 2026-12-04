@@ -246,14 +246,19 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  pointer-events: none;
+  z-index: 5;
 }
 
 #splitCanvas {
   position: absolute;
   top: 0;
   left: 0;
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 70vh;
+  object-fit: contain;
 }
 
 .split-divider {
@@ -265,6 +270,9 @@ body {
   background: var(--accent);
   cursor: ew-resize;
   box-shadow: 0 0 8px var(--accent);
+  pointer-events: auto;
+  z-index: 6;
+  touch-action: none;
 }
 
 .split-handle {
@@ -830,7 +838,7 @@ input[type="range"]::-webkit-slider-thumb {
   margin-top: 6px;
   padding: 4px 0;
   background: var(--bg-input);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-color);
   border-radius: 4px;
   color: var(--text-muted);
   font-size: 11px;

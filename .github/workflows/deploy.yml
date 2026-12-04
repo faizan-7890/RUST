@@ -2,7 +2,7 @@ name: Deploy Rust+Wasm Studio to GitHub Pages
 
 on:
   push:
-    branches: ["db"]
+    branches: ["main", "db"]
   workflow_dispatch:
 
 permissions:
@@ -33,9 +33,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install Binaryen (wasm-opt)
-        uses: taiki-e/install-action@v2
-        with:
-          tool: binaryen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release view --repo WebAssembly/binaryen --json tagName -q .tagName)
+          gh release download "$TAG" --repo WebAssembly/binaryen --pattern "*x86_64-linux.tar.gz" --dir /tmp
+          tar -xzf /tmp/binaryen-*-x86_64-linux.tar.gz -C /tmp
+          BIN_DIR=$(find /tmp -maxdepth 3 -type f -name wasm-opt -exec dirname {} \; | head -n 1)
+          if [ -z "$BIN_DIR" ]; then
+            echo "Failed to locate wasm-opt in extracted Binaryen archive" >&2
+            exit 1
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
 
       - name: Install wasm-pack
         uses: taiki-e/install-action@v2

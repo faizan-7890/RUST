@@ -15,24 +15,26 @@ fn sample_bilinear_channel(
     y: f32,
     channel_offset: usize,
 ) -> f32 {
-    let w = width as i32;
-    let h = height as i32;
+    let w = width as usize;
+    let h = height as usize;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
 
-    let x_clamped = x.clamp(0.0, (w - 1) as f32);
-    let y_clamped = y.clamp(0.0, (h - 1) as f32);
+    let x_clamped = if x.is_finite() { x.clamp(0.0, max_x) } else { 0.0 };
+    let y_clamped = if y.is_finite() { y.clamp(0.0, max_y) } else { 0.0 };
 
-    let x0 = x_clamped.floor() as i32;
-    let y0 = y_clamped.floor() as i32;
+    let x0 = (x_clamped.floor() as i64).clamp(0, w as i64 - 1) as usize;
+    let y0 = (y_clamped.floor() as i64).clamp(0, h as i64 - 1) as usize;
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
 
     let s = x_clamped - x0 as f32;
     let t = y_clamped - y0 as f32;
 
-    let idx00 = ((y0 * w + x0) as usize) * 4 + channel_offset;
-    let idx10 = ((y0 * w + x1) as usize) * 4 + channel_offset;
-    let idx01 = ((y1 * w + x0) as usize) * 4 + channel_offset;
-    let idx11 = ((y1 * w + x1) as usize) * 4 + channel_offset;
+    let idx00 = (y0 * w + x0) * 4 + channel_offset;
+    let idx10 = (y0 * w + x1) * 4 + channel_offset;
+    let idx01 = (y1 * w + x0) * 4 + channel_offset;
+    let idx11 = (y1 * w + x1) * 4 + channel_offset;
 
     let v00 = buffer[idx00] as f32;
     let v10 = buffer[idx10] as f32;
@@ -64,7 +66,21 @@ pub fn apply_lens_optics(
     if width == 0 || height == 0 {
         return;
     }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+    if !k1.is_finite() || !k2.is_finite() || !ca_amount.is_finite() || !ca_angle_deg.is_finite() {
+        dst[..expected].copy_from_slice(&src[..expected]);
+        return;
+    }
 
+    let w_usize = width as usize;
     let w_f = width as f32;
     let h_f = height as f32;
     let mid_x = w_f * 0.5;
@@ -76,7 +92,7 @@ pub fn apply_lens_optics(
 
     // If both are inert, perform direct buffer copy
     if !ca_active && !dist_active {
-        dst.copy_from_slice(src);
+        dst[..expected].copy_from_slice(&src[..expected]);
         return;
     }
 
@@ -87,6 +103,7 @@ pub fn apply_lens_optics(
     for y in 0..height {
         let y_diff = y as f32 - mid_y;
         let y_norm = y_diff / max_r;
+        let row_off = (y as usize) * w_usize;
 
         for x in 0..width {
             let x_diff = x as f32 - mid_x;
@@ -106,7 +123,8 @@ pub fn apply_lens_optics(
             let src_x_base = mid_x + x_diff * radial_dist;
             let src_y_base = mid_y + y_diff * radial_dist;
 
-            let dst_idx = ((y * width + x) as usize) * 4;
+            let dst_idx = (row_off + (x as usize)) * 4;
+            let a_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 3);
 
             if ca_active {
                 // Wavelength dispersion: Red expands, Blue compresses relative to optical center
@@ -126,20 +144,20 @@ pub fn apply_lens_optics(
                 let g_sample = sample_bilinear_channel(src, width, height, src_g_x, src_g_y, 1);
                 let b_sample = sample_bilinear_channel(src, width, height, src_b_x, src_b_y, 2);
 
-                dst[dst_idx] = r_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 1] = g_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 2] = b_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 3] = src[dst_idx + 3];
+                dst[dst_idx] = r_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 1] = g_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 2] = b_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 3] = a_sample.round().clamp(0.0, 255.0) as u8;
             } else {
-                // Radial geometric distortion only (all RGB channels sample identical coordinates)
+                // Radial geometric distortion only (all RGBA channels sample identical coordinates)
                 let r_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 0);
                 let g_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 1);
                 let b_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 2);
 
-                dst[dst_idx] = r_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 1] = g_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 2] = b_sample.clamp(0.0, 255.0) as u8;
-                dst[dst_idx + 3] = src[dst_idx + 3];
+                dst[dst_idx] = r_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 1] = g_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 2] = b_sample.round().clamp(0.0, 255.0) as u8;
+                dst[dst_idx + 3] = a_sample.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -155,11 +173,29 @@ pub fn apply_lens_optics_in_place(
     ca_amount: f32,
     ca_angle_deg: f32,
 ) {
+    if width == 0
+        || height == 0
+        || !k1.is_finite()
+        || !k2.is_finite()
+        || !ca_amount.is_finite()
+        || !ca_angle_deg.is_finite()
+    {
+        return;
+    }
     if k1.abs() <= 0.0001 && k2.abs() <= 0.0001 && ca_amount.abs() <= 0.0001 {
         return;
     }
-    let src = buffer.to_vec();
-    apply_lens_optics(&src, buffer, width, height, k1, k2, ca_amount, ca_angle_deg);
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if buffer.len() < expected {
+        return;
+    }
+    let src = buffer[..expected].to_vec();
+    apply_lens_optics(&src, &mut buffer[..expected], width, height, k1, k2, ca_amount, ca_angle_deg);
 }
 
 #[cfg(test)]

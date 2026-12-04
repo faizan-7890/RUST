@@ -6,6 +6,11 @@ let wasmModule = null;
 let mainThreadProcessor = null;
 let worker = null;
 let workerReady = false;
+let workerInitFailed = false;
+let pendingLoadImage = null;
+let pendingCustomLut = null;
+let lastCustomCubeContent = null;
+let cachedMaskImageData = null;
 let offscreenTransferred = false;
 let originalImage = null;
 let originalRawData = null;
@@ -245,16 +250,53 @@ async function bootstrap() {
   }
 }
 
+function fallbackToMainThread(reason) {
+  console.warn("Falling back to Main Thread:", reason);
+  workerReady = false;
+  workerInitFailed = true;
+  state.workerEnabled = false;
+  pendingLoadImage = null;
+  pendingCustomLut = null;
+  if (els.toggleWorker) els.toggleWorker.checked = false;
+  updateThreadStatus();
+  if (mainThreadProcessor) {
+    requestRender();
+  }
+}
+
 function initWorker() {
   try {
     worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+
+    worker.onerror = (err) => {
+      console.error("Web Worker error:", err);
+      fallbackToMainThread(err?.message || "Worker runtime error");
+    };
+
+    worker.onmessageerror = (err) => {
+      console.error("Web Worker messageerror:", err);
+    };
 
     worker.onmessage = (e) => {
       const { type, duration, histogram, pixels, width, height, jsAvg, scalarAvg, simdAvg, speedup } = e.data;
 
       if (type === "INIT_SUCCESS") {
         workerReady = true;
+        workerInitFailed = false;
         updateThreadStatus();
+        if (pendingLoadImage) {
+          const { data, width: imgW, height: imgH } = pendingLoadImage;
+          pendingLoadImage = null;
+          worker.postMessage({
+            type: "LOAD_IMAGE",
+            payload: { data, width: imgW, height: imgH }
+          }, [data.buffer]);
+          requestRender();
+        }
+      } else if (type === "INIT_ERROR") {
+        fallbackToMainThread(e.data.error || "INIT_ERROR");
+      } else if (type === "WORKER_ERROR") {
+        console.error("Worker error:", e.data.messageType, e.data.error);
       } else if (type === "IMAGE_LOADED") {
         if (histogram) updateHistogram(histogram);
       } else if (type === "RENDER_COMPLETE") {
@@ -270,9 +312,16 @@ function initWorker() {
       } else if (type === "TRANSFORM_COMPLETE") {
         canvas.width = width;
         canvas.height = height;
-        splitCanvas.width = width;
-        splitCanvas.height = height;
+        if (maskCanvas && (maskCanvas.width !== width || maskCanvas.height !== height)) {
+          maskCanvas.width = width;
+          maskCanvas.height = height;
+        }
+        transformSplitCanvas(e.data.action, width, height);
         els.imageDimensions.textContent = `${width} × ${height}`;
+        if (e.data.mask) {
+          latestMaskBytes = new Uint8Array(e.data.mask);
+          renderMaskOverlay(e.data.mask, width, height);
+        }
         requestRender();
       } else if (type === "BENCHMARK_COMPLETE") {
         els.benchJs.textContent = `${jsAvg} ms`;
@@ -287,6 +336,9 @@ function initWorker() {
         if (e.data.mask) {
           renderMaskOverlay(e.data.mask, e.data.width, e.data.height);
         }
+        if (e.data.needsRender) {
+          requestRender();
+        }
       } else if (type === "MASK_CLEARED") {
         latestMaskActive = false;
         latestMaskBytes = null;
@@ -295,41 +347,60 @@ function initWorker() {
         requestRender();
       } else if (type === "3D_LUT_LOADED") {
         if (e.data.success) {
+          const filename = pendingCustomLut?.filename || e.data.filename || "Custom .CUBE";
+          lastCustomCubeContent = pendingCustomLut?.content || null;
+          pendingCustomLut = null;
+          activateCustomLutState(filename);
           requestRender();
         } else {
+          pendingCustomLut = null;
+          syncControls();
           alert("Failed to parse .cube LUT file in Web Worker.");
         }
-      } else if (type === "3D_LUT_PRESET_SET" || type === "3D_LUT_CLEARED") {
+      } else if (type === "3D_LUT_PRESET_SET") {
+        if (e.data.success !== false) {
+          requestRender();
+        }
+      } else if (type === "3D_LUT_CLEARED") {
         requestRender();
       } else if (type === "HISTORY_UPDATED") {
         updateHistoryUI(e.data.canUndo, e.data.canRedo, e.data.count, e.data.cursor, e.data.historyJson);
       } else if (type === "HISTORY_RESTORED") {
-        const { width, height, pixels, histogram, hasActiveMask, mask, canUndo, canRedo, count, cursor, historyJson } = e.data;
+        const { width: restW, height: restH, pixels: restPixels, histogram: restHist, hasActiveMask, mask, canUndo, canRedo, count, cursor, historyJson } = e.data;
         latestMaskActive = Boolean(hasActiveMask);
         latestMaskBytes = mask ? new Uint8Array(mask) : null;
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-          splitCanvas.width = width;
-          splitCanvas.height = height;
-          els.imageDimensions.textContent = `${width} × ${height}`;
+        if (canvas.width !== restW || canvas.height !== restH) {
+          canvas.width = restW;
+          canvas.height = restH;
+          if (maskCanvas) {
+            maskCanvas.width = restW;
+            maskCanvas.height = restH;
+          }
+          syncSplitCanvasDimensions(restW, restH);
+          els.imageDimensions.textContent = `${restW} × ${restH}`;
         }
-        if (pixels && !offscreenTransferred) {
-          ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+        if (restPixels && !offscreenTransferred) {
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(restPixels), restW, restH), 0, 0);
         }
-        if (histogram) updateHistogram(histogram);
-        if (mask) renderMaskOverlay(mask, width, height);
+        if (restHist) updateHistogram(restHist);
+        if (mask) renderMaskOverlay(mask, restW, restH);
         updateMaskStatus(hasActiveMask);
         updateHistoryUI(canUndo, canRedo, count, cursor, historyJson);
         updateSplitView();
+      } else if (type === "STATE_EXPORTED") {
+        if (e.data.hasProcessor) {
+          applyExportedWorkerState(e.data);
+        } else {
+          requestRender();
+        }
+      } else if (type === "STATE_SYNCED") {
+        requestRender();
       }
     };
 
     worker.postMessage({ type: "INIT_WASM" });
   } catch (err) {
-    console.warn("Web Worker initialization failed, falling back to Main Thread:", err);
-    state.workerEnabled = false;
-    updateThreadStatus();
+    fallbackToMainThread(err);
   }
 }
 
@@ -393,6 +464,154 @@ function renderCurveSvg() {
   });
 }
 
+function createOrReuseMainProcessor(width, height) {
+  if (mainThreadProcessor) {
+    if (mainThreadProcessor.width() !== width || mainThreadProcessor.height() !== height) {
+      mainThreadProcessor.free();
+      mainThreadProcessor = new ImageProcessor(width, height);
+    }
+  } else {
+    mainThreadProcessor = new ImageProcessor(width, height);
+  }
+  return mainThreadProcessor;
+}
+
+function syncProcessorLut(proc) {
+  if (!proc) return;
+  if (state.lut3dCustomLoaded && lastCustomCubeContent) {
+    proc.load_3d_lut_cube(lastCustomCubeContent);
+  } else if (state.lut3dPreset && state.lut3dPreset !== "none") {
+    proc.set_3d_lut_preset(state.lut3dPreset);
+  } else {
+    proc.clear_3d_lut();
+  }
+  proc.set_3d_lut_intensity(state.lut3dIntensity);
+}
+
+function activateCustomLutState(filename) {
+  state.lut3dActive = true;
+  state.lut3dCustomLoaded = true;
+  state.lut3dPreset = null;
+  state.lut3dCustomName = filename;
+
+  document.querySelectorAll("[data-lut]").forEach((b) => b.classList.remove("active"));
+  if (els.lut3dStatusBadge) {
+    els.lut3dStatusBadge.textContent = filename.replace(/\.cube$/i, "");
+    els.lut3dStatusBadge.classList.add("active-lut");
+  }
+  if (els.btnClearLut) {
+    els.btnClearLut.style.display = "block";
+    els.btnClearLut.textContent = `Clear ${filename}`;
+  }
+}
+
+function transformSplitCanvas(action, targetW, targetH) {
+  if (!splitCanvas || !splitCtx || splitCanvas.width === 0 || splitCanvas.height === 0) return;
+
+  const tmp = document.createElement("canvas");
+  tmp.width = splitCanvas.width;
+  tmp.height = splitCanvas.height;
+  const tmpCtx = tmp.getContext("2d");
+  tmpCtx.drawImage(splitCanvas, 0, 0);
+
+  if (action === "ROTATE_90" || action === "ROTATE_270") {
+    splitCanvas.width = targetW || tmp.height;
+    splitCanvas.height = targetH || tmp.width;
+  } else {
+    splitCanvas.width = targetW || tmp.width;
+    splitCanvas.height = targetH || tmp.height;
+  }
+
+  splitCtx.save();
+  splitCtx.clearRect(0, 0, splitCanvas.width, splitCanvas.height);
+  if (action === "FLIP_H") {
+    splitCtx.translate(splitCanvas.width, 0);
+    splitCtx.scale(-1, 1);
+    splitCtx.drawImage(tmp, 0, 0);
+  } else if (action === "FLIP_V") {
+    splitCtx.translate(0, splitCanvas.height);
+    splitCtx.scale(1, -1);
+    splitCtx.drawImage(tmp, 0, 0);
+  } else if (action === "ROTATE_90") {
+    splitCtx.translate(splitCanvas.width, 0);
+    splitCtx.rotate(Math.PI / 2);
+    splitCtx.drawImage(tmp, 0, 0);
+  } else if (action === "ROTATE_270") {
+    splitCtx.translate(0, splitCanvas.height);
+    splitCtx.rotate(-Math.PI / 2);
+    splitCtx.drawImage(tmp, 0, 0);
+  } else {
+    splitCtx.drawImage(tmp, 0, 0, splitCanvas.width, splitCanvas.height);
+  }
+  splitCtx.restore();
+}
+
+function syncSplitCanvasDimensions(width, height) {
+  if (!splitCanvas || !splitCtx) return;
+  if (splitCanvas.width === width && splitCanvas.height === height) return;
+  splitCanvas.width = width;
+  splitCanvas.height = height;
+  if (!originalImage) return;
+  const origW = originalImage.naturalWidth || originalImage.width;
+  const origH = originalImage.naturalHeight || originalImage.height;
+  splitCtx.save();
+  splitCtx.clearRect(0, 0, width, height);
+  if (origW === width && origH === height) {
+    splitCtx.drawImage(originalImage, 0, 0);
+  } else if (origW === height && origH === width) {
+    splitCtx.translate(width, 0);
+    splitCtx.rotate(Math.PI / 2);
+    splitCtx.drawImage(originalImage, 0, 0);
+  } else {
+    splitCtx.drawImage(originalImage, 0, 0, width, height);
+  }
+  splitCtx.restore();
+}
+
+function applyExportedWorkerState(data) {
+  const { width, height, basePixels, currentPixels, maskBytes, maskEnabled } = data;
+  canvas.width = width;
+  canvas.height = height;
+  if (maskCanvas) {
+    maskCanvas.width = width;
+    maskCanvas.height = height;
+  }
+  syncSplitCanvasDimensions(width, height);
+  els.imageDimensions.textContent = `${width} × ${height}`;
+
+  const proc = createOrReuseMainProcessor(width, height);
+  proc.load_image(new Uint8ClampedArray(basePixels), width, height);
+
+  if (maskBytes) {
+    new Uint8Array(wasmModule.memory.buffer, proc.mask_ptr(), proc.mask_len()).set(new Uint8Array(maskBytes));
+  }
+  proc.set_mask_enabled(!!maskEnabled);
+
+  if (currentPixels) {
+    new Uint8ClampedArray(wasmModule.memory.buffer, proc.pixel_ptr(), proc.pixel_len()).set(
+      new Uint8ClampedArray(currentPixels)
+    );
+  }
+
+  syncProcessorLut(proc);
+  proc.set_simd_enabled(state.simdEnabled);
+
+  latestMaskActive = !!maskEnabled;
+  latestMaskBytes = maskBytes ? new Uint8Array(maskBytes) : null;
+  updateMaskStatus(!!maskEnabled);
+  if (maskBytes) {
+    renderMaskOverlay(maskBytes, width, height);
+  }
+  updateHistoryUI(
+    proc.can_undo(),
+    proc.can_redo(),
+    proc.history_count(),
+    proc.history_cursor(),
+    proc.history_json()
+  );
+  requestRender();
+}
+
 // 4. Image Loading and Processor Setup
 function setupImage(img) {
   originalImage = img;
@@ -413,27 +632,38 @@ function setupImage(img) {
   originalRawData = new Uint8ClampedArray(imgData.data);
 
   // Main Thread Processor Fallback
-  mainThreadProcessor = new ImageProcessor(w, h);
-  mainThreadProcessor.load_image(originalRawData, w, h);
-  mainThreadProcessor.set_simd_enabled(state.simdEnabled);
+  const proc = createOrReuseMainProcessor(w, h);
+  proc.load_image(originalRawData, w, h);
+  syncProcessorLut(proc);
+  proc.set_simd_enabled(state.simdEnabled);
   updateHistoryUI(
-    mainThreadProcessor.can_undo(),
-    mainThreadProcessor.can_redo(),
-    mainThreadProcessor.history_count(),
-    mainThreadProcessor.history_cursor(),
-    mainThreadProcessor.history_json()
+    proc.can_undo(),
+    proc.can_redo(),
+    proc.history_count(),
+    proc.history_cursor(),
+    proc.history_json()
   );
 
-  // Offload to Web Worker
-  if (worker && workerReady) {
-    worker.postMessage({
-      type: "LOAD_IMAGE",
-      payload: {
-        data: originalRawData,
+  // Offload to Web Worker (or queue if worker WASM init is still in progress)
+  if (worker) {
+    const workerCopy = new Uint8ClampedArray(originalRawData);
+    if (workerReady) {
+      pendingLoadImage = null;
+      worker.postMessage({
+        type: "LOAD_IMAGE",
+        payload: {
+          data: workerCopy,
+          width: w,
+          height: h
+        }
+      }, [workerCopy.buffer]);
+    } else if (!workerInitFailed) {
+      pendingLoadImage = {
+        data: workerCopy,
         width: w,
         height: h
-      }
-    });
+      };
+    }
   }
 
   if (maskCanvas) {
@@ -443,6 +673,7 @@ function setupImage(img) {
   }
   latestMaskActive = false;
   latestMaskBytes = null;
+  cachedMaskImageData = null;
   updateMaskStatus(false);
 
   splitCtx.drawImage(img, 0, 0);
@@ -468,21 +699,26 @@ function renderMaskOverlay(maskBuffer, width, height) {
   if (maskCanvas.width !== width || maskCanvas.height !== height) {
     maskCanvas.width = width;
     maskCanvas.height = height;
+    cachedMaskImageData = null;
+  }
+  if (!cachedMaskImageData || cachedMaskImageData.width !== width || cachedMaskImageData.height !== height) {
+    cachedMaskImageData = maskCtx.createImageData(width, height);
   }
   const maskBytes = new Uint8Array(maskBuffer);
-  const imgData = maskCtx.createImageData(width, height);
-  const data = imgData.data;
+  const data = cachedMaskImageData.data;
   for (let i = 0; i < maskBytes.length; i++) {
     const m = maskBytes[i];
+    const idx = i * 4;
     if (m > 0) {
-      const idx = i * 4;
       data[idx] = 244;
       data[idx + 1] = 63;
       data[idx + 2] = 94;
       data[idx + 3] = Math.round(m * 0.55);
+    } else {
+      data[idx + 3] = 0;
     }
   }
-  maskCtx.putImageData(imgData, 0, 0);
+  maskCtx.putImageData(cachedMaskImageData, 0, 0);
   maskCanvas.style.display = "block";
 }
 
@@ -604,8 +840,11 @@ function restoreMainThreadState() {
   const h = mainThreadProcessor.height();
   canvas.width = w;
   canvas.height = h;
-  splitCanvas.width = w;
-  splitCanvas.height = h;
+  if (maskCanvas) {
+    maskCanvas.width = w;
+    maskCanvas.height = h;
+  }
+  syncSplitCanvasDimensions(w, h);
   els.imageDimensions.textContent = `${w} × ${h}`;
 
   const ptr = mainThreadProcessor.pixel_ptr();
@@ -628,23 +867,36 @@ function restoreMainThreadState() {
 
 // 5. Render Request Loop
 let renderPending = false;
+let renderRafId = null;
+
 function requestRender() {
   if (renderPending) return;
   renderPending = true;
-  requestAnimationFrame(() => {
-    applyFilters();
+  renderRafId = requestAnimationFrame(() => {
+    renderRafId = null;
     renderPending = false;
+    applyFilters();
   });
 }
 
-function applyFilters() {
+function renderNow(historyLabel = null) {
+  if (renderRafId !== null) {
+    cancelAnimationFrame(renderRafId);
+    renderRafId = null;
+  }
+  renderPending = false;
+  applyFilters(historyLabel);
+}
+
+function applyFilters(historyLabel = null) {
   if (state.workerEnabled && worker && workerReady) {
     // Background Worker Pipeline (Non-blocking)
     worker.postMessage({
       type: "RENDER",
       payload: {
         state,
-        curves
+        curves,
+        historyLabel
       }
     });
   } else if (mainThreadProcessor) {
@@ -709,6 +961,17 @@ function applyFilters() {
 
     updateHistogram(mainThreadProcessor.get_histogram());
     updateSplitView();
+
+    if (historyLabel) {
+      mainThreadProcessor.push_history(historyLabel);
+      updateHistoryUI(
+        mainThreadProcessor.can_undo(),
+        mainThreadProcessor.can_redo(),
+        mainThreadProcessor.history_count(),
+        mainThreadProcessor.history_cursor(),
+        mainThreadProcessor.history_json()
+      );
+    }
   }
 }
 
@@ -880,9 +1143,56 @@ function setupEventListeners() {
   // Web Worker Hardware Toggle
   if (els.toggleWorker) {
     els.toggleWorker.addEventListener("change", (e) => {
-      state.workerEnabled = e.target.checked;
+      const enable = e.target.checked;
+      if (enable && (!worker || workerInitFailed)) {
+        e.target.checked = false;
+        state.workerEnabled = false;
+        updateThreadStatus();
+        return;
+      }
+
+      state.workerEnabled = enable;
       updateThreadStatus();
-      requestRender();
+
+      if (!enable) {
+        if (worker && workerReady) {
+          worker.postMessage({ type: "EXPORT_STATE" });
+        } else {
+          requestRender();
+        }
+      } else if (worker && workerReady && mainThreadProcessor) {
+        const width = mainThreadProcessor.width();
+        const height = mainThreadProcessor.height();
+        const currentPixels = new Uint8ClampedArray(mainThreadProcessor.get_pixels());
+        mainThreadProcessor.reset_to_base();
+        const basePixels = new Uint8ClampedArray(mainThreadProcessor.get_pixels());
+        new Uint8ClampedArray(
+          wasmModule.memory.buffer,
+          mainThreadProcessor.pixel_ptr(),
+          mainThreadProcessor.pixel_len()
+        ).set(currentPixels);
+        const maskBytes = new Uint8Array(mainThreadProcessor.get_mask());
+        const maskEnabled = mainThreadProcessor.is_mask_enabled();
+
+        worker.postMessage({
+          type: "SYNC_STATE",
+          payload: {
+            width,
+            height,
+            basePixels,
+            currentPixels,
+            maskBytes,
+            maskEnabled,
+            simdEnabled: state.simdEnabled,
+            lut3dCustomLoaded: state.lut3dCustomLoaded,
+            lut3dCubeContent: lastCustomCubeContent,
+            lut3dPreset: state.lut3dPreset,
+            lut3dIntensity: state.lut3dIntensity
+          }
+        }, [basePixels.buffer, currentPixels.buffer, maskBytes.buffer]);
+      } else {
+        requestRender();
+      }
     });
   }
 
@@ -1022,9 +1332,19 @@ function setupEventListeners() {
 
     window.addEventListener("pointermove", (e) => {
       if (brush.active && brushCursor) {
-        brushCursor.style.left = `${e.clientX}px`;
-        brushCursor.style.top = `${e.clientY}px`;
-        brushCursor.style.display = "block";
+        const rect = canvasViewEl.getBoundingClientRect();
+        const inside =
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom;
+        if (inside || brush.drawing) {
+          brushCursor.style.left = `${e.clientX - rect.left}px`;
+          brushCursor.style.top = `${e.clientY - rect.top}px`;
+          brushCursor.style.display = "block";
+        } else {
+          brushCursor.style.display = "none";
+        }
       }
 
       if (!brush.active || !brush.drawing) return;
@@ -1034,26 +1354,28 @@ function setupEventListeners() {
       brush.lastY = y;
     });
 
-    window.addEventListener("pointerup", () => {
-      if (brush.drawing) {
-        brush.drawing = false;
-        brush.lastX = null;
-        brush.lastY = null;
-        const label = brush.erase ? "Brush Erase" : "Brush Mask";
-        if (state.workerEnabled && worker && workerReady) {
-          worker.postMessage({ type: "PUSH_HISTORY", payload: { label } });
-        } else if (mainThreadProcessor) {
-          mainThreadProcessor.push_history(label);
-          updateHistoryUI(
-            mainThreadProcessor.can_undo(),
-            mainThreadProcessor.can_redo(),
-            mainThreadProcessor.history_count(),
-            mainThreadProcessor.history_cursor(),
-            mainThreadProcessor.history_json()
-          );
-        }
+    const finishBrushStroke = () => {
+      if (!brush.drawing) return;
+      brush.drawing = false;
+      brush.lastX = null;
+      brush.lastY = null;
+      const label = brush.erase ? "Brush Erase" : "Brush Mask";
+      if (state.workerEnabled && worker && workerReady) {
+        worker.postMessage({ type: "PUSH_HISTORY", payload: { label } });
+      } else if (mainThreadProcessor) {
+        mainThreadProcessor.push_history(label);
+        updateHistoryUI(
+          mainThreadProcessor.can_undo(),
+          mainThreadProcessor.can_redo(),
+          mainThreadProcessor.history_count(),
+          mainThreadProcessor.history_cursor(),
+          mainThreadProcessor.history_json()
+        );
       }
-    });
+    };
+
+    window.addEventListener("pointerup", finishBrushStroke);
+    window.addEventListener("pointercancel", finishBrushStroke);
 
     canvasViewEl.addEventListener("pointerleave", () => {
       if (brushCursor) brushCursor.style.display = "none";
@@ -1126,9 +1448,11 @@ function setupEventListeners() {
     requestRender();
   });
 
-  window.addEventListener("pointerup", () => {
+  const stopCurveDrag = () => {
     draggedPointIdx = null;
-  });
+  };
+  window.addEventListener("pointerup", stopCurveDrag);
+  window.addEventListener("pointercancel", stopCurveDrag);
 
   els.curveSvg.addEventListener("contextmenu", e => e.preventDefault());
 
@@ -1308,13 +1632,21 @@ function setupEventListeners() {
   bindToggle(els.btnInvert, "invert");
 
   // Instant Kernels
-  els.btnSobel.addEventListener("click", () => {
-    if (mainThreadProcessor) {
-      mainThreadProcessor.sobel_edges();
-      mainThreadProcessor.commit_as_base_with_label("Sobel Edges");
+  const applyKernelCommit = (workerMsg, mainThreadAction, label) => {
+    if (state.workerEnabled && worker && workerReady) {
+      worker.postMessage(workerMsg);
+    } else if (mainThreadProcessor) {
+      mainThreadAction(mainThreadProcessor);
+      mainThreadProcessor.commit_as_base_with_label(label);
       const ptr = mainThreadProcessor.pixel_ptr();
       const len = mainThreadProcessor.pixel_len();
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(wasmModule.memory.buffer, ptr, len), canvas.width, canvas.height), 0, 0);
+      ctx.putImageData(
+        new ImageData(new Uint8ClampedArray(wasmModule.memory.buffer, ptr, len), canvas.width, canvas.height),
+        0,
+        0
+      );
+      updateHistogram(mainThreadProcessor.get_histogram());
+      updateSplitView();
       updateHistoryUI(
         mainThreadProcessor.can_undo(),
         mainThreadProcessor.can_redo(),
@@ -1323,24 +1655,25 @@ function setupEventListeners() {
         mainThreadProcessor.history_json()
       );
     }
-  });
+  };
 
-  els.btnEmboss.addEventListener("click", () => {
-    if (mainThreadProcessor) {
-      mainThreadProcessor.emboss();
-      mainThreadProcessor.commit_as_base_with_label("Emboss");
-      const ptr = mainThreadProcessor.pixel_ptr();
-      const len = mainThreadProcessor.pixel_len();
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(wasmModule.memory.buffer, ptr, len), canvas.width, canvas.height), 0, 0);
-      updateHistoryUI(
-        mainThreadProcessor.can_undo(),
-        mainThreadProcessor.can_redo(),
-        mainThreadProcessor.history_count(),
-        mainThreadProcessor.history_cursor(),
-        mainThreadProcessor.history_json()
-      );
-    }
-  });
+  if (els.btnSobel) {
+    els.btnSobel.addEventListener("click", () => {
+      applyKernelCommit({ type: "SOBEL" }, (p) => p.sobel_edges(), "Sobel Edges");
+    });
+  }
+
+  if (els.btnEmboss) {
+    els.btnEmboss.addEventListener("click", () => {
+      applyKernelCommit({ type: "EMBOSS" }, (p) => p.emboss(), "Emboss");
+    });
+  }
+
+  if (els.btnSolarize) {
+    els.btnSolarize.addEventListener("click", () => {
+      applyKernelCommit({ type: "SOLARIZE", payload: { threshold: 128 } }, (p) => p.solarize(128), "Solarize");
+    });
+  }
 
   // Geometry
   els.btnFlipH.addEventListener("click", () => {
@@ -1349,6 +1682,7 @@ function setupEventListeners() {
     } else if (mainThreadProcessor) {
       mainThreadProcessor.flip_horizontal();
       mainThreadProcessor.push_history("Flip Horizontal");
+      transformSplitCanvas("FLIP_H", canvas.width, canvas.height);
       applyFilters();
       updateHistoryUI(
         mainThreadProcessor.can_undo(),
@@ -1366,6 +1700,7 @@ function setupEventListeners() {
     } else if (mainThreadProcessor) {
       mainThreadProcessor.flip_vertical();
       mainThreadProcessor.push_history("Flip Vertical");
+      transformSplitCanvas("FLIP_V", canvas.width, canvas.height);
       applyFilters();
       updateHistoryUI(
         mainThreadProcessor.can_undo(),
@@ -1383,11 +1718,19 @@ function setupEventListeners() {
     } else if (mainThreadProcessor) {
       mainThreadProcessor.rotate_90();
       mainThreadProcessor.push_history("Rotate 90° CW");
-      canvas.width = mainThreadProcessor.width();
-      canvas.height = mainThreadProcessor.height();
-      splitCanvas.width = canvas.width;
-      splitCanvas.height = canvas.height;
-      els.imageDimensions.textContent = `${canvas.width} × ${canvas.height}`;
+      const newW = mainThreadProcessor.width();
+      const newH = mainThreadProcessor.height();
+      canvas.width = newW;
+      canvas.height = newH;
+      if (maskCanvas) {
+        maskCanvas.width = newW;
+        maskCanvas.height = newH;
+      }
+      transformSplitCanvas("ROTATE_90", newW, newH);
+      els.imageDimensions.textContent = `${newW} × ${newH}`;
+      if (mainThreadProcessor.is_mask_enabled()) {
+        renderMaskOverlay(mainThreadProcessor.get_mask(), newW, newH);
+      }
       applyFilters();
       updateHistoryUI(
         mainThreadProcessor.can_undo(),
@@ -1402,29 +1745,19 @@ function setupEventListeners() {
   // 3D LUT File Loading & Preset Selection
   function loadCubeContent(content, filename = "Custom .CUBE") {
     if (state.workerEnabled && worker && workerReady) {
-      worker.postMessage({ type: "LOAD_3D_LUT", payload: { content } });
+      pendingCustomLut = { content, filename };
+      worker.postMessage({ type: "LOAD_3D_LUT", payload: { content, filename } });
     } else if (mainThreadProcessor) {
       const success = mainThreadProcessor.load_3d_lut_cube(content);
       if (!success) {
         alert("Failed to parse .cube LUT file.");
+        syncControls();
         return;
       }
+      lastCustomCubeContent = content;
+      activateCustomLutState(filename);
+      requestRender();
     }
-    state.lut3dActive = true;
-    state.lut3dCustomLoaded = true;
-    state.lut3dPreset = null;
-    state.lut3dCustomName = filename;
-
-    document.querySelectorAll("[data-lut]").forEach((b) => b.classList.remove("active"));
-    if (els.lut3dStatusBadge) {
-      els.lut3dStatusBadge.textContent = filename.replace(/\.cube$/i, "");
-      els.lut3dStatusBadge.classList.add("active-lut");
-    }
-    if (els.btnClearLut) {
-      els.btnClearLut.style.display = "block";
-      els.btnClearLut.textContent = `Clear ${filename}`;
-    }
-    requestRender();
   }
 
   // 3D LUT Preset Pills
@@ -1435,6 +1768,8 @@ function setupEventListeners() {
       const lut = btn.dataset.lut;
       state.lut3dPreset = lut;
       state.lut3dCustomLoaded = false;
+      state.lut3dCustomName = null;
+      lastCustomCubeContent = null;
       if (els.btnClearLut) els.btnClearLut.style.display = "none";
 
       if (lut === "none") {
@@ -1447,6 +1782,7 @@ function setupEventListeners() {
           worker.postMessage({ type: "CLEAR_3D_LUT" });
         } else if (mainThreadProcessor) {
           mainThreadProcessor.clear_3d_lut();
+          requestRender();
         }
       } else {
         state.lut3dActive = true;
@@ -1458,9 +1794,9 @@ function setupEventListeners() {
           worker.postMessage({ type: "SET_3D_LUT_PRESET", payload: { preset: lut } });
         } else if (mainThreadProcessor) {
           mainThreadProcessor.set_3d_lut_preset(lut);
+          requestRender();
         }
       }
-      requestRender();
     });
   });
 
@@ -1485,6 +1821,10 @@ function setupEventListeners() {
       const file = e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
+      reader.onerror = () => {
+        console.error("Failed to read LUT file:", reader.error);
+        alert("Failed to read .cube LUT file.");
+      };
       reader.onload = (evt) => {
         loadCubeContent(evt.target.result, file.name);
       };
@@ -1500,6 +1840,7 @@ function setupEventListeners() {
       state.lut3dCustomLoaded = false;
       state.lut3dPreset = "none";
       state.lut3dCustomName = null;
+      lastCustomCubeContent = null;
       els.btnClearLut.style.display = "none";
 
       const noneBtn = document.querySelector('[data-lut="none"]');
@@ -1515,8 +1856,8 @@ function setupEventListeners() {
         worker.postMessage({ type: "CLEAR_3D_LUT" });
       } else if (mainThreadProcessor) {
         mainThreadProcessor.clear_3d_lut();
+        requestRender();
       }
-      requestRender();
     });
   }
 
@@ -1579,43 +1920,18 @@ function setupEventListeners() {
       }
       updateAllLuts();
       syncControls();
-      requestRender();
-      const label = `Preset: ${p}`;
-      if (state.workerEnabled && worker && workerReady) {
-        worker.postMessage({ type: "PUSH_HISTORY", payload: { label } });
-      } else if (mainThreadProcessor) {
-        mainThreadProcessor.push_history(label);
-        updateHistoryUI(
-          mainThreadProcessor.can_undo(),
-          mainThreadProcessor.can_redo(),
-          mainThreadProcessor.history_count(),
-          mainThreadProcessor.history_cursor(),
-          mainThreadProcessor.history_json()
-        );
-      }
+      renderNow(`Preset: ${p}`);
     });
   });
 
   // Reset
   els.btnReset.addEventListener("click", () => {
     resetState();
+    lastCustomCubeContent = null;
     updateAllLuts();
     syncControls();
     if (mainThreadProcessor) mainThreadProcessor.reset_to_base();
-    requestRender();
-    const label = "Reset Parameters";
-    if (state.workerEnabled && worker && workerReady) {
-      worker.postMessage({ type: "PUSH_HISTORY", payload: { label } });
-    } else if (mainThreadProcessor) {
-      mainThreadProcessor.push_history(label);
-      updateHistoryUI(
-        mainThreadProcessor.can_undo(),
-        mainThreadProcessor.can_redo(),
-        mainThreadProcessor.history_count(),
-        mainThreadProcessor.history_cursor(),
-        mainThreadProcessor.history_json()
-      );
-    }
+    renderNow("Reset Parameters");
   });
 
   // Export
@@ -1652,6 +1968,10 @@ function setupEventListeners() {
     if (file) {
       if (file.name.endsWith(".cube") || file.name.endsWith(".3dl")) {
         const reader = new FileReader();
+        reader.onerror = () => {
+          console.error("Failed to read LUT file:", reader.error);
+          alert("Failed to read .cube LUT file.");
+        };
         reader.onload = (evt) => loadCubeContent(evt.target.result, file.name);
         reader.readAsText(file);
       } else if (file.type.startsWith("image/")) {
@@ -1666,20 +1986,56 @@ function setupEventListeners() {
     els.splitContainer.style.display = state.splitView ? "block" : "none";
     updateSplitView();
   });
+
+  if (els.splitDivider && els.splitContainer) {
+    let draggingSplit = false;
+    const updateSplitFromPointer = (e) => {
+      const rect = els.splitContainer.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      state.splitPos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      updateSplitView();
+    };
+
+    els.splitDivider.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      draggingSplit = true;
+      els.splitDivider.setPointerCapture(e.pointerId);
+      updateSplitFromPointer(e);
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!draggingSplit) return;
+      updateSplitFromPointer(e);
+    });
+
+    const stopSplitDrag = () => {
+      draggingSplit = false;
+    };
+    window.addEventListener("pointerup", stopSplitDrag);
+    window.addEventListener("pointercancel", stopSplitDrag);
+  }
 }
 
 function updateSplitView() {
   if (!state.splitView) return;
-  const w = canvas.width;
-  const clipWidth = w * state.splitPos;
-  splitCanvas.style.clipPath = `polygon(0 0, ${clipWidth}px 0, ${clipWidth}px 100%, 0 100%)`;
-  els.splitDivider.style.left = `${state.splitPos * 100}%`;
+  const pct = `${(state.splitPos * 100).toFixed(4)}%`;
+  splitCanvas.style.clipPath = `polygon(0 0, ${pct} 0, ${pct} 100%, 0 100%)`;
+  els.splitDivider.style.left = pct;
 }
 
 function handleImageFile(file) {
   const reader = new FileReader();
+  reader.onerror = () => {
+    console.error("Failed to read image file:", reader.error);
+    alert("Failed to read image file.");
+  };
   reader.onload = (event) => {
     const img = new Image();
+    img.onerror = () => {
+      console.error("Failed to decode image:", file.name);
+      alert("Failed to load image. The file may be corrupted or unsupported.");
+    };
     img.onload = () => setupImage(img);
     img.src = event.target.result;
   };

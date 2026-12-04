@@ -21,7 +21,20 @@ query ListMyProjects @auth(level: USER) {
 }
 
 query GetProjectById($id: UUID!) @auth(level: USER) {
-  project(id: $id) {
+  projects(
+    where: {
+      _and: [
+        { id: { eq: $id } }
+        {
+          _or: [
+            { ownerUid: { eq_expr: "auth.uid" } }
+            { isPublic: { eq: true } }
+          ]
+        }
+      ]
+    }
+    limit: 1
+  ) {
     id
     ownerUid
     name
