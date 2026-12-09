@@ -1,13 +1,23 @@
 // Web Worker: Dedicated Rust Wasm Compute & OffscreenCanvas Thread
-import init, { ImageProcessor, generate_spline_lut, is_simd_available } from "./pkg/wasm_image_processor.js";
+import { loadWasmPackage } from "./wasm-loader.js";
 
+let wasmPkg = null;
 let wasmModule = null;
 let initPromise = null;
 let messageQueue = Promise.resolve();
 let processor = null;
+let previewProcessor = null;
+let previewCanvas = null;
+let previewCtx = null;
+let previewScratchCanvas = null;
+let previewScratchCtx = null;
 let offscreenCanvas = null;
 let offscreenCtx = null;
 let useSimd = true;
+let cachedLutSource = { type: "none", content: null, preset: "none", intensity: 1.0 };
+
+const PREVIEW_THRESHOLD_DIM = 1280;
+const PREVIEW_MAX_DIM = 960;
 
 const luts = {
   master: new Uint8Array(256),
@@ -17,12 +27,13 @@ const luts = {
 };
 
 async function ensureWasmInitialized() {
-  if (wasmModule) return wasmModule;
+  if (wasmPkg && wasmModule) return wasmPkg;
   if (!initPromise) {
-    initPromise = init()
-      .then((mod) => {
-        wasmModule = mod;
-        return mod;
+    initPromise = loadWasmPackage()
+      .then((loaded) => {
+        wasmPkg = loaded;
+        wasmModule = loaded.wasmModule;
+        return loaded;
       })
       .catch((err) => {
         initPromise = null;
@@ -32,7 +43,27 @@ async function ensureWasmInitialized() {
   return initPromise;
 }
 
+function computePreviewDims(width, height) {
+  const maxDim = Math.max(width, height);
+  if (maxDim <= PREVIEW_THRESHOLD_DIM) return null;
+  const scale = PREVIEW_MAX_DIM / maxDim;
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+function freePreviewProcessor() {
+  if (previewProcessor) {
+    previewProcessor.free();
+    previewProcessor = null;
+  }
+  previewCanvas = null;
+  previewCtx = null;
+}
+
 function createOrReuseProcessor(width, height) {
+  const { ImageProcessor } = wasmPkg;
   if (processor) {
     if (processor.width() !== width || processor.height() !== height) {
       processor.free();
@@ -44,43 +75,171 @@ function createOrReuseProcessor(width, height) {
   return processor;
 }
 
-function postCurrentFrame(elapsed = "0.00") {
-  if (!processor) return;
-  const hist = processor.get_histogram();
-  const width = processor.width();
-  const height = processor.height();
+function downsampleRgbaNearest(srcBytes, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor((y * srcH) / dstH));
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.floor((x * srcW) / dstW));
+      const sIdx = (sy * srcW + sx) * 4;
+      const dIdx = (y * dstW + x) * 4;
+      dst[dIdx] = srcBytes[sIdx];
+      dst[dIdx + 1] = srcBytes[sIdx + 1];
+      dst[dIdx + 2] = srcBytes[sIdx + 2];
+      dst[dIdx + 3] = srcBytes[sIdx + 3];
+    }
+  }
+  return dst;
+}
+
+function downsampleMaskNearest(srcMask, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8Array(dstW * dstH);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor((y * srcH) / dstH));
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.floor((x * srcW) / dstW));
+      dst[y * dstW + x] = srcMask[sy * srcW + sx];
+    }
+  }
+  return dst;
+}
+
+function applyCachedLutToProcessor(proc) {
+  if (!proc) return;
+  if (cachedLutSource.type === "cube" && cachedLutSource.content) {
+    proc.load_3d_lut_cube(cachedLutSource.content);
+  } else if (cachedLutSource.type === "preset" && cachedLutSource.preset && cachedLutSource.preset !== "none") {
+    proc.set_3d_lut_preset(cachedLutSource.preset);
+  } else {
+    proc.clear_3d_lut();
+  }
+  proc.set_3d_lut_intensity(cachedLutSource.intensity ?? 1.0);
+}
+
+function syncPreviewBaseFromProcessor() {
+  if (!processor) {
+    freePreviewProcessor();
+    return;
+  }
+  const fullW = processor.width();
+  const fullH = processor.height();
+  const dims = computePreviewDims(fullW, fullH);
+  if (!dims) {
+    freePreviewProcessor();
+    return;
+  }
+
+  const { ImageProcessor } = wasmPkg;
+  if (previewProcessor) {
+    if (previewProcessor.width() !== dims.width || previewProcessor.height() !== dims.height) {
+      previewProcessor.free();
+      previewProcessor = new ImageProcessor(dims.width, dims.height);
+    }
+  } else {
+    previewProcessor = new ImageProcessor(dims.width, dims.height);
+  }
+
+  if (!previewCanvas || previewCanvas.width !== dims.width || previewCanvas.height !== dims.height) {
+    previewCanvas = new OffscreenCanvas(dims.width, dims.height);
+    previewCtx = previewCanvas.getContext("2d");
+  }
+
+  // Extract full-res base pixels safely (preserving current_pixels)
+  const savedCurrent = new Uint8ClampedArray(processor.get_pixels());
+  processor.reset_to_base();
+  const fullBase = processor.get_pixels();
+  new Uint8ClampedArray(wasmModule.memory.buffer, processor.pixel_ptr(), processor.pixel_len()).set(savedCurrent);
+
+  let downsampled = null;
+  if (typeof OffscreenCanvas !== "undefined") {
+    if (!previewScratchCanvas || previewScratchCanvas.width !== fullW || previewScratchCanvas.height !== fullH) {
+      previewScratchCanvas = new OffscreenCanvas(fullW, fullH);
+      previewScratchCtx = previewScratchCanvas.getContext("2d");
+    }
+    previewScratchCtx.putImageData(new ImageData(new Uint8ClampedArray(fullBase), fullW, fullH), 0, 0);
+    previewCtx.clearRect(0, 0, dims.width, dims.height);
+    previewCtx.drawImage(previewScratchCanvas, 0, 0, dims.width, dims.height);
+    downsampled = new Uint8ClampedArray(previewCtx.getImageData(0, 0, dims.width, dims.height).data);
+  } else {
+    downsampled = downsampleRgbaNearest(fullBase, fullW, fullH, dims.width, dims.height);
+  }
+
+  previewProcessor.load_image(downsampled, dims.width, dims.height);
+  syncPreviewMaskFromProcessor();
+  applyCachedLutToProcessor(previewProcessor);
+  previewProcessor.set_simd_enabled(useSimd);
+}
+
+function syncPreviewMaskFromProcessor() {
+  if (!processor || !previewProcessor) return;
+  const fullW = processor.width();
+  const fullH = processor.height();
+  const pw = previewProcessor.width();
+  const ph = previewProcessor.height();
+  const maskEnabled = processor.is_mask_enabled();
+  previewProcessor.set_mask_enabled(maskEnabled);
+  if (maskEnabled) {
+    const downMask = downsampleMaskNearest(processor.get_mask(), fullW, fullH, pw, ph);
+    new Uint8Array(wasmModule.memory.buffer, previewProcessor.mask_ptr(), previewProcessor.mask_len()).set(downMask);
+  } else {
+    previewProcessor.clear_mask();
+  }
+}
+
+function postCurrentFrame(elapsed = "0.00", targetProc = processor, isPreview = false) {
+  if (!targetProc) return;
+  const fullWidth = processor ? processor.width() : targetProc.width();
+  const fullHeight = processor ? processor.height() : targetProc.height();
+  const procW = targetProc.width();
+  const procH = targetProc.height();
+  const hist = targetProc.get_histogram();
 
   if (offscreenCanvas && offscreenCtx) {
-    offscreenCanvas.width = width;
-    offscreenCanvas.height = height;
-    const pixelPtr = processor.pixel_ptr();
-    const pixelLen = processor.pixel_len();
+    if (offscreenCanvas.width !== fullWidth || offscreenCanvas.height !== fullHeight) {
+      offscreenCanvas.width = fullWidth;
+      offscreenCanvas.height = fullHeight;
+    }
+    const pixelPtr = targetProc.pixel_ptr();
+    const pixelLen = targetProc.pixel_len();
     const wasmMemory = new Uint8ClampedArray(wasmModule.memory.buffer, pixelPtr, pixelLen);
-    const imgData = new ImageData(wasmMemory, width, height);
-    offscreenCtx.putImageData(imgData, 0, 0);
+    const imgData = new ImageData(wasmMemory, procW, procH);
+
+    if (isPreview && (procW !== fullWidth || procH !== fullHeight)) {
+      if (!previewCanvas || previewCanvas.width !== procW || previewCanvas.height !== procH) {
+        previewCanvas = new OffscreenCanvas(procW, procH);
+        previewCtx = previewCanvas.getContext("2d");
+      }
+      previewCtx.putImageData(imgData, 0, 0);
+      offscreenCtx.clearRect(0, 0, fullWidth, fullHeight);
+      offscreenCtx.drawImage(previewCanvas, 0, 0, fullWidth, fullHeight);
+    } else {
+      offscreenCtx.putImageData(imgData, 0, 0);
+    }
 
     self.postMessage({
       type: "RENDER_COMPLETE",
       duration: elapsed,
+      isPreview,
       histogram: Array.from(hist)
     });
   } else {
-    const pixels = processor.get_pixels();
+    const pixels = targetProc.get_pixels();
     self.postMessage({
       type: "RENDER_COMPLETE",
       duration: elapsed,
+      isPreview,
       pixels: pixels.buffer,
-      width,
-      height,
+      width: procW,
+      height: procH,
+      fullWidth,
+      fullHeight,
       histogram: Array.from(hist)
     }, [pixels.buffer]);
   }
 }
 
-function renderPipeline(state, curves) {
-  if (!processor) return;
-  const t0 = performance.now();
-
+function executePipelineOn(targetProc, state, curves) {
+  if (!targetProc) return;
   if (curves) {
     updateChannelLut(curves.master, "master");
     updateChannelLut(curves.r, "r");
@@ -88,14 +247,15 @@ function renderPipeline(state, curves) {
     updateChannelLut(curves.b, "b");
   }
 
-  processor.set_simd_enabled(state.simdEnabled ?? useSimd);
+  targetProc.set_simd_enabled(state.simdEnabled ?? useSimd);
   if (state.lut3dIntensity !== undefined) {
-    processor.set_3d_lut_intensity(state.lut3dIntensity);
+    cachedLutSource.intensity = state.lut3dIntensity;
+    targetProc.set_3d_lut_intensity(state.lut3dIntensity);
   }
   if (state.lut3dPreset !== undefined && state.lut3dPreset !== null) {
-    processor.set_3d_lut_preset(state.lut3dPreset);
+    targetProc.set_3d_lut_preset(state.lut3dPreset);
   }
-  processor.apply_pipeline(
+  targetProc.apply_pipeline(
     state.brightness,
     state.contrast,
     state.saturation,
@@ -130,7 +290,7 @@ function renderPipeline(state, curves) {
   const oklchActive = oklchLightness !== 0.0 || oklchChroma !== 1.0 ||
                       oklchHueRotation !== 0.0 || oklchSelBoost !== 1.0;
   if (oklchActive) {
-    processor.apply_oklch_adjustments(
+    targetProc.apply_oklch_adjustments(
       oklchLightness,
       oklchChroma,
       oklchHueRotation,
@@ -139,16 +299,23 @@ function renderPipeline(state, curves) {
       oklchSelBoost
     );
   }
+}
 
+function renderPipeline(state, curves, usePreviewProxy = false) {
+  if (!processor) return;
+  const canPreview = usePreviewProxy && previewProcessor !== null;
+  const targetProc = canPreview ? previewProcessor : processor;
+  const t0 = performance.now();
+  executePipelineOn(targetProc, state, curves);
   const elapsed = (performance.now() - t0).toFixed(2);
-  postCurrentFrame(elapsed);
+  postCurrentFrame(elapsed, targetProc, canPreview);
 }
 
 function updateChannelLut(pts, channel) {
   const flat = [];
   pts.forEach(p => { flat.push(p.x); flat.push(p.y); });
-  if (generate_spline_lut) {
-    luts[channel] = generate_spline_lut(new Float32Array(flat));
+  if (wasmPkg && wasmPkg.generate_spline_lut) {
+    luts[channel] = wasmPkg.generate_spline_lut(new Float32Array(flat));
   } else {
     for (let i = 0; i < 256; i++) luts[channel][i] = i;
   }
@@ -168,6 +335,7 @@ function postHistoryState() {
 
 function sendRestoredState() {
   if (!processor) return;
+  syncPreviewBaseFromProcessor();
   const width = processor.width();
   const height = processor.height();
   const hist = processor.get_histogram();
@@ -225,10 +393,15 @@ async function handleMessage(e) {
     switch (type) {
       case "INIT_WASM": {
         try {
-          await ensureWasmInitialized();
-          const simdActive = typeof is_simd_available === "function" ? is_simd_available() : false;
+          const loaded = await ensureWasmInitialized();
+          const simdActive = typeof loaded.is_simd_available === "function" ? loaded.is_simd_available() : false;
           useSimd = simdActive;
-          self.postMessage({ type: "INIT_SUCCESS", isSimd: simdActive });
+          self.postMessage({
+            type: "INIT_SUCCESS",
+            isSimd: simdActive,
+            simdVariant: loaded.variant,
+            simdSupported: loaded.simdSupported,
+          });
         } catch (err) {
           self.postMessage({ type: "INIT_ERROR", error: err instanceof Error ? err.message : String(err) });
         }
@@ -242,6 +415,12 @@ async function handleMessage(e) {
         break;
       }
 
+      case "DETACH_OFFSCREEN_CANVAS": {
+        offscreenCanvas = null;
+        offscreenCtx = null;
+        break;
+      }
+
       case "LOAD_IMAGE": {
         const { data, width, height } = payload;
         await ensureWasmInitialized();
@@ -249,6 +428,7 @@ async function handleMessage(e) {
         const proc = createOrReuseProcessor(width, height);
         proc.load_image(data, width, height);
         proc.set_simd_enabled(useSimd);
+        syncPreviewBaseFromProcessor();
 
         if (offscreenCanvas && offscreenCtx) {
           offscreenCanvas.width = width;
@@ -261,6 +441,7 @@ async function handleMessage(e) {
           type: "IMAGE_LOADED",
           width,
           height,
+          hasPreviewProxy: previewProcessor !== null,
           histogram: Array.from(proc.get_histogram())
         });
         postHistoryState();
@@ -269,8 +450,8 @@ async function handleMessage(e) {
 
       case "RENDER": {
         if (!processor) return;
-        const { state, curves, historyLabel } = payload;
-        renderPipeline(state, curves);
+        const { state, curves, historyLabel, preview } = payload;
+        renderPipeline(state, curves, Boolean(preview) && !historyLabel);
         if (historyLabel) {
           processor.push_history(historyLabel);
           postHistoryState();
@@ -282,9 +463,10 @@ async function handleMessage(e) {
         if (!processor) return;
         const { x0, y0, x1, y1, radius, feather, opacity, erase, state, curves } = payload;
         processor.draw_brush_stroke(x0, y0, x1, y1, radius, feather, opacity, erase);
+        syncPreviewMaskFromProcessor();
 
         if (state) {
-          renderPipeline(state, curves);
+          renderPipeline(state, curves, false);
         } else {
           postCurrentFrame();
         }
@@ -305,6 +487,7 @@ async function handleMessage(e) {
         if (!processor) return;
         processor.clear_mask();
         processor.set_mask_enabled(false);
+        syncPreviewMaskFromProcessor();
         self.postMessage({ type: "MASK_CLEARED" });
         break;
       }
@@ -312,6 +495,7 @@ async function handleMessage(e) {
       case "INVERT_MASK": {
         if (!processor) return;
         processor.invert_mask();
+        syncPreviewMaskFromProcessor();
         const maskBytes = processor.get_mask();
         self.postMessage({
           type: "MASK_UPDATED",
@@ -327,7 +511,43 @@ async function handleMessage(e) {
       case "TOGGLE_MASK": {
         if (!processor) return;
         processor.set_mask_enabled(payload.enabled);
+        syncPreviewMaskFromProcessor();
         self.postMessage({ type: "MASK_TOGGLED", enabled: payload.enabled });
+        break;
+      }
+
+      case "EXPORT_MASK_RLE": {
+        if (!processor) return;
+        const rle = processor.export_mask_rle();
+        const copy = new Uint8Array(rle);
+        self.postMessage({
+          type: "MASK_RLE_EXPORTED",
+          data: copy.buffer,
+          rawBytes: processor.mask_len(),
+          compressedBytes: copy.byteLength,
+        }, [copy.buffer]);
+        break;
+      }
+
+      case "IMPORT_MASK_RLE": {
+        if (!processor) return;
+        const bytes = new Uint8Array(payload.data);
+        const success = processor.import_mask_rle(bytes);
+        if (!success) {
+          self.postMessage({ type: "MASK_RLE_IMPORTED", success: false });
+          break;
+        }
+        syncPreviewMaskFromProcessor();
+        const maskBytes = processor.get_mask();
+        self.postMessage({
+          type: "MASK_UPDATED",
+          mask: maskBytes.buffer,
+          width: processor.width(),
+          height: processor.height(),
+          hasActiveMask: processor.is_mask_enabled(),
+          needsRender: true
+        }, [maskBytes.buffer]);
+        self.postMessage({ type: "MASK_RLE_IMPORTED", success: true });
         break;
       }
 
@@ -335,6 +555,10 @@ async function handleMessage(e) {
         if (!processor) return;
         const { content, filename } = payload;
         const success = processor.load_3d_lut_cube(content);
+        if (success) {
+          cachedLutSource = { ...cachedLutSource, type: "cube", content };
+          if (previewProcessor) previewProcessor.load_3d_lut_cube(content);
+        }
         self.postMessage({ type: "3D_LUT_LOADED", success, filename });
         break;
       }
@@ -343,6 +567,10 @@ async function handleMessage(e) {
         if (!processor) return;
         const { preset } = payload;
         const success = processor.set_3d_lut_preset(preset);
+        if (success) {
+          cachedLutSource = { ...cachedLutSource, type: "preset", preset, content: null };
+          if (previewProcessor) previewProcessor.set_3d_lut_preset(preset);
+        }
         self.postMessage({ type: "3D_LUT_PRESET_SET", preset, success });
         break;
       }
@@ -350,13 +578,17 @@ async function handleMessage(e) {
       case "SET_3D_LUT_INTENSITY": {
         if (!processor) return;
         const { intensity } = payload;
+        cachedLutSource.intensity = intensity;
         processor.set_3d_lut_intensity(intensity);
+        if (previewProcessor) previewProcessor.set_3d_lut_intensity(intensity);
         break;
       }
 
       case "CLEAR_3D_LUT": {
         if (!processor) return;
+        cachedLutSource = { ...cachedLutSource, type: "none", preset: "none", content: null };
         processor.clear_3d_lut();
+        if (previewProcessor) previewProcessor.clear_3d_lut();
         self.postMessage({ type: "3D_LUT_CLEARED" });
         break;
       }
@@ -373,6 +605,7 @@ async function handleMessage(e) {
         if (!processor) return;
         processor.sobel_edges();
         processor.commit_as_base_with_label("Sobel Edges");
+        syncPreviewBaseFromProcessor();
         postCurrentFrame();
         postHistoryState();
         break;
@@ -382,6 +615,7 @@ async function handleMessage(e) {
         if (!processor) return;
         processor.emboss();
         processor.commit_as_base_with_label("Emboss");
+        syncPreviewBaseFromProcessor();
         postCurrentFrame();
         postHistoryState();
         break;
@@ -392,6 +626,7 @@ async function handleMessage(e) {
         const threshold = payload?.threshold ?? 128;
         processor.solarize(threshold);
         processor.commit_as_base_with_label("Solarize");
+        syncPreviewBaseFromProcessor();
         postCurrentFrame();
         postHistoryState();
         break;
@@ -424,6 +659,7 @@ async function handleMessage(e) {
         }
 
         processor.push_history(label);
+        syncPreviewBaseFromProcessor();
 
         if (offscreenCanvas && offscreenCtx) {
           const pixelPtr = processor.pixel_ptr();
@@ -443,6 +679,34 @@ async function handleMessage(e) {
           mask: maskBytes ? maskBytes.buffer : null
         }, transferables);
         postHistoryState();
+        break;
+      }
+
+      case "EXPORT_IMAGE": {
+        if (!processor) return;
+        const { mimeType = "image/png", quality = 0.92 } = payload || {};
+        const width = processor.width();
+        const height = processor.height();
+
+        let exportCanvas = offscreenCanvas;
+        let exportCtx = offscreenCtx;
+        const needTempCanvas = !exportCanvas || exportCanvas.width !== width || exportCanvas.height !== height;
+        if (needTempCanvas) {
+          exportCanvas = new OffscreenCanvas(width, height);
+          exportCtx = exportCanvas.getContext("2d");
+          const ptr = processor.pixel_ptr();
+          const len = processor.pixel_len();
+          const wasmMemory = new Uint8ClampedArray(wasmModule.memory.buffer, ptr, len);
+          exportCtx.putImageData(new ImageData(wasmMemory, width, height), 0, 0);
+        }
+
+        const blob = await exportCanvas.convertToBlob({ type: mimeType, quality });
+        const buffer = await blob.arrayBuffer();
+        self.postMessage({
+          type: "IMAGE_EXPORTED",
+          buffer,
+          mimeType: blob.type || mimeType,
+        }, [buffer]);
         break;
       }
 
@@ -515,15 +779,19 @@ async function handleMessage(e) {
 
         if (lut3dCustomLoaded && lut3dCubeContent) {
           proc.load_3d_lut_cube(lut3dCubeContent);
+          cachedLutSource = { type: "cube", content: lut3dCubeContent, preset: "none", intensity: lut3dIntensity ?? 1.0 };
         } else if (lut3dPreset && lut3dPreset !== "none") {
           proc.set_3d_lut_preset(lut3dPreset);
+          cachedLutSource = { type: "preset", content: null, preset: lut3dPreset, intensity: lut3dIntensity ?? 1.0 };
         } else {
           proc.clear_3d_lut();
+          cachedLutSource = { type: "none", content: null, preset: "none", intensity: lut3dIntensity ?? 1.0 };
         }
         if (lut3dIntensity !== undefined) {
           proc.set_3d_lut_intensity(lut3dIntensity);
         }
         proc.set_simd_enabled(simdEnabled ?? useSimd);
+        syncPreviewBaseFromProcessor();
 
         postHistoryState();
         self.postMessage({ type: "STATE_SYNCED" });
@@ -570,6 +838,7 @@ async function handleMessage(e) {
         if (!processor) return;
         const { label } = payload;
         processor.commit_as_base_with_label(label || "Commit Changes");
+        syncPreviewBaseFromProcessor();
         postHistoryState();
         break;
       }

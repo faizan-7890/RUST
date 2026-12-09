@@ -51,10 +51,18 @@ jobs:
         with:
           tool: wasm-pack
 
-      - name: Build Rust WebAssembly package with SIMD128
+      - name: Run Rust unit tests
+        run: cargo test --lib
+
+      - name: Build baseline Rust WebAssembly package (www/pkg)
+        env:
+          RUSTFLAGS: "-C target-feature=-simd128"
+        run: wasm-pack build --release --target web --out-dir www/pkg
+
+      - name: Build SIMD128 Rust WebAssembly package (www/pkg-simd)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: wasm-pack build --release --target web --out-dir www/pkg
+        run: wasm-pack build --release --target web --out-dir www/pkg-simd
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -66,6 +74,11 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run build
+          rm -rf dist/pkg-simd
+          mkdir -p dist/pkg-simd
+          cp -R pkg-simd/* dist/pkg-simd/
+          test -f dist/pkg-simd/wasm_image_processor.js
+          test -f dist/pkg-simd/wasm_image_processor_bg.wasm
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3

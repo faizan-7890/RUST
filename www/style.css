@@ -972,7 +972,43 @@ input[type="range"]::-webkit-slider-thumb {
   border-color: rgba(248, 113, 113, 0.4);
 }
 
+/* Export Format & Quality Controls */
+.export-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 
+.export-select {
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  color: var(--text-main);
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.export-quality-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.export-quality-wrap input[type="range"] {
+  width: 58px;
+}
+
+.mt-1 {
+  margin-top: 6px;
+}
 
 
 
