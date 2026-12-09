@@ -5,6 +5,10 @@ import topLevelAwait from "vite-plugin-top-level-await";
 export default defineConfig({
   base: "./",
   plugins: [wasm(), topLevelAwait()],
+  worker: {
+    format: "es",
+    plugins: () => [wasm(), topLevelAwait()]
+  },
   server: {
     port: 3000,
     open: true
