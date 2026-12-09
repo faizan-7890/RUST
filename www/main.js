@@ -1,6 +1,7 @@
-import init, { ImageProcessor, generate_spline_lut, is_simd_available } from "./pkg/wasm_image_processor.js";
+import { loadWasmPackage } from "./wasm-loader.js";
 
 // Global Application State
+let wasmPkg = null;
 let wasmModule = null;
 let mainThreadProcessor = null;
 let worker = null;
@@ -11,8 +12,16 @@ let pendingCustomLut = null;
 let lastCustomCubeContent = null;
 let cachedMaskImageData = null;
 let offscreenTransferred = false;
+let currentImageWidth = 0;
+let currentImageHeight = 0;
 let originalImage = null;
 let originalRawData = null;
+
+// Off-DOM scratch canvas for pixel extraction & preview scaling (never touches transferred mainCanvas)
+const extractCanvas = document.createElement("canvas");
+const extractCtx = extractCanvas.getContext("2d", { willReadFrequently: true });
+const previewBlitCanvas = document.createElement("canvas");
+const previewBlitCtx = previewBlitCanvas.getContext("2d");
 
 let canvas = document.getElementById("mainCanvas");
 let ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -113,6 +122,10 @@ const els = {
   btnReset: document.getElementById("btnReset"),
   btnResetCurve: document.getElementById("btnResetCurve"),
   btnDownload: document.getElementById("btnDownload"),
+  exportFormat: document.getElementById("exportFormat"),
+  exportQualityWrap: document.getElementById("exportQualityWrap"),
+  sliderExportQuality: document.getElementById("sliderExportQuality"),
+  valExportQuality: document.getElementById("valExportQuality"),
   btnFlipH: document.getElementById("btnFlipH"),
   btnFlipV: document.getElementById("btnFlipV"),
   btnRotate90: document.getElementById("btnRotate90"),
@@ -143,6 +156,8 @@ const els = {
   toggleMaskOverlay: document.getElementById("toggleMaskOverlay"),
   btnClearMask: document.getElementById("btnClearMask"),
   btnInvertMask: document.getElementById("btnInvertMask"),
+  btnExportMaskRle: document.getElementById("btnExportMaskRle"),
+  maskRleUpload: document.getElementById("maskRleUpload"),
   // 3D LUT Elements
   lut3dStatusBadge: document.getElementById("lut3dStatusBadge"),
   sliderLutIntensity: document.getElementById("sliderLutIntensity"),
@@ -228,8 +243,9 @@ requestAnimationFrame(updateFpsLoop);
 // 2. Initialize Web Worker & Main Thread Engine
 async function bootstrap() {
   try {
-    wasmModule = await init();
-    const simdActive = typeof is_simd_available === "function" ? is_simd_available() : false;
+    wasmPkg = await loadWasmPackage();
+    wasmModule = wasmPkg.wasmModule;
+    const simdActive = typeof wasmPkg.is_simd_available === "function" ? wasmPkg.is_simd_available() : false;
     state.simdEnabled = simdActive;
 
     if (els.simdStatus) {
@@ -247,6 +263,47 @@ async function bootstrap() {
   }
 }
 
+function attachOffscreenCanvasIfSupported() {
+  if (
+    !worker ||
+    offscreenTransferred ||
+    !state.workerEnabled ||
+    typeof canvas.transferControlToOffscreen !== "function"
+  ) {
+    return false;
+  }
+  try {
+    const offscreen = canvas.transferControlToOffscreen();
+    offscreenTransferred = true;
+    ctx = null;
+    worker.postMessage({ type: "ATTACH_OFFSCREEN_CANVAS", payload: { canvas: offscreen } }, [offscreen]);
+    updateThreadStatus();
+    return true;
+  } catch (err) {
+    console.warn("OffscreenCanvas transfer unavailable, falling back to pixel transfer:", err);
+    offscreenTransferred = false;
+    return false;
+  }
+}
+
+function reclaimMainCanvasFromOffscreen() {
+  if (!offscreenTransferred) return;
+  if (worker && workerReady) {
+    worker.postMessage({ type: "DETACH_OFFSCREEN_CANVAS" });
+  }
+  const freshCanvas = document.createElement("canvas");
+  freshCanvas.id = canvas.id || "mainCanvas";
+  if (canvas.className) freshCanvas.className = canvas.className;
+  freshCanvas.width = currentImageWidth || 1280;
+  freshCanvas.height = currentImageHeight || 720;
+  freshCanvas.style.cursor = canvas.style.cursor;
+  canvas.replaceWith(freshCanvas);
+  canvas = freshCanvas;
+  ctx = canvas.getContext("2d", { willReadFrequently: true });
+  offscreenTransferred = false;
+  updateThreadStatus();
+}
+
 function fallbackToMainThread(reason) {
   console.warn("Falling back to Main Thread:", reason);
   workerReady = false;
@@ -254,6 +311,7 @@ function fallbackToMainThread(reason) {
   state.workerEnabled = false;
   pendingLoadImage = null;
   pendingCustomLut = null;
+  reclaimMainCanvasFromOffscreen();
   if (els.toggleWorker) els.toggleWorker.checked = false;
   updateThreadStatus();
   if (mainThreadProcessor) {
@@ -275,11 +333,12 @@ function initWorker() {
     };
 
     worker.onmessage = (e) => {
-      const { type, duration, histogram, pixels, width, height, jsAvg, scalarAvg, simdAvg, speedup } = e.data;
+      const { type, duration, histogram, pixels, width, height, fullWidth, fullHeight, isPreview, jsAvg, scalarAvg, simdAvg, speedup } = e.data;
 
       if (type === "INIT_SUCCESS") {
         workerReady = true;
         workerInitFailed = false;
+        attachOffscreenCanvasIfSupported();
         updateThreadStatus();
         if (pendingLoadImage) {
           const { data, width: imgW, height: imgH } = pendingLoadImage;
@@ -294,21 +353,37 @@ function initWorker() {
         fallbackToMainThread(e.data.error || "INIT_ERROR");
       } else if (type === "WORKER_ERROR") {
         console.error("Worker error:", e.data.messageType, e.data.error);
+      } else if (type === "OFFSCREEN_ATTACHED") {
+        updateThreadStatus();
       } else if (type === "IMAGE_LOADED") {
         if (histogram) updateHistogram(histogram);
       } else if (type === "RENDER_COMPLETE") {
         if (duration && els.wasmExecTime) {
-          els.wasmExecTime.textContent = `${duration} ms`;
+          els.wasmExecTime.textContent = isPreview ? `${duration} ms (proxy)` : `${duration} ms`;
         }
         if (histogram) updateHistogram(histogram);
-        if (pixels && !offscreenTransferred) {
+        if (pixels && !offscreenTransferred && ctx) {
           const imgData = new ImageData(new Uint8ClampedArray(pixels), width, height);
-          ctx.putImageData(imgData, 0, 0);
+          const targetW = fullWidth || width;
+          const targetH = fullHeight || height;
+          if (isPreview && (width !== targetW || height !== targetH)) {
+            previewBlitCanvas.width = width;
+            previewBlitCanvas.height = height;
+            previewBlitCtx.putImageData(imgData, 0, 0);
+            ctx.clearRect(0, 0, targetW, targetH);
+            ctx.drawImage(previewBlitCanvas, 0, 0, targetW, targetH);
+          } else {
+            ctx.putImageData(imgData, 0, 0);
+          }
         }
         updateSplitView();
       } else if (type === "TRANSFORM_COMPLETE") {
-        canvas.width = width;
-        canvas.height = height;
+        currentImageWidth = width;
+        currentImageHeight = height;
+        if (!offscreenTransferred) {
+          canvas.width = width;
+          canvas.height = height;
+        }
         if (maskCanvas && (maskCanvas.width !== width || maskCanvas.height !== height)) {
           maskCanvas.width = width;
           maskCanvas.height = height;
@@ -337,6 +412,16 @@ function initWorker() {
         updateMaskStatus(false);
         if (maskCtx && maskCanvas) maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
         requestRender();
+      } else if (type === "MASK_RLE_EXPORTED") {
+        triggerBlobDownload(new Blob([e.data.data], { type: "application/octet-stream" }), `rust-mask-${Date.now()}.rmsk`);
+      } else if (type === "MASK_RLE_IMPORTED") {
+        if (!e.data.success) {
+          alert("Failed to import .rmsk mask (invalid file or mismatched dimensions).");
+        }
+      } else if (type === "IMAGE_EXPORTED") {
+        const mimeType = e.data.mimeType || "image/png";
+        const ext = mimeToExtension(mimeType);
+        triggerBlobDownload(new Blob([e.data.buffer], { type: mimeType }), `rust-filtered-${Date.now()}.${ext}`);
       } else if (type === "3D_LUT_LOADED") {
         if (e.data.success) {
           const filename = pendingCustomLut?.filename || e.data.filename || "Custom .CUBE";
@@ -359,9 +444,13 @@ function initWorker() {
         updateHistoryUI(e.data.canUndo, e.data.canRedo, e.data.count, e.data.cursor, e.data.historyJson);
       } else if (type === "HISTORY_RESTORED") {
         const { width: restW, height: restH, pixels: restPixels, histogram: restHist, hasActiveMask, mask, canUndo, canRedo, count, cursor, historyJson } = e.data;
-        if (canvas.width !== restW || canvas.height !== restH) {
-          canvas.width = restW;
-          canvas.height = restH;
+        if (currentImageWidth !== restW || currentImageHeight !== restH) {
+          currentImageWidth = restW;
+          currentImageHeight = restH;
+          if (!offscreenTransferred) {
+            canvas.width = restW;
+            canvas.height = restH;
+          }
           if (maskCanvas) {
             maskCanvas.width = restW;
             maskCanvas.height = restH;
@@ -369,7 +458,7 @@ function initWorker() {
           syncSplitCanvasDimensions(restW, restH);
           els.imageDimensions.textContent = `${restW} × ${restH}`;
         }
-        if (restPixels && !offscreenTransferred) {
+        if (restPixels && !offscreenTransferred && ctx) {
           ctx.putImageData(new ImageData(new Uint8ClampedArray(restPixels), restW, restH), 0, 0);
         }
         if (restHist) updateHistogram(restHist);
@@ -412,8 +501,8 @@ function updateChannelLut(channel) {
   const flat = [];
   pts.forEach(p => { flat.push(p.x); flat.push(p.y); });
   
-  if (wasmModule && generate_spline_lut) {
-    luts[channel] = generate_spline_lut(new Float32Array(flat));
+  if (wasmPkg && wasmPkg.generate_spline_lut) {
+    luts[channel] = wasmPkg.generate_spline_lut(new Float32Array(flat));
   } else {
     for (let i = 0; i < 256; i++) luts[channel][i] = i;
   }
@@ -455,6 +544,7 @@ function renderCurveSvg() {
 }
 
 function createOrReuseMainProcessor(width, height) {
+  const { ImageProcessor } = wasmPkg;
   if (mainThreadProcessor) {
     if (mainThreadProcessor.width() !== width || mainThreadProcessor.height() !== height) {
       mainThreadProcessor.free();
@@ -464,6 +554,21 @@ function createOrReuseMainProcessor(width, height) {
     mainThreadProcessor = new ImageProcessor(width, height);
   }
   return mainThreadProcessor;
+}
+
+function mimeToExtension(mimeType) {
+  if (mimeType === "image/jpeg") return "jpg";
+  if (mimeType === "image/webp") return "webp";
+  return "png";
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.download = filename;
+  link.href = url;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function syncProcessorLut(proc) {
@@ -560,6 +665,9 @@ function syncSplitCanvasDimensions(width, height) {
 
 function applyExportedWorkerState(data) {
   const { width, height, basePixels, currentPixels, maskBytes, maskEnabled } = data;
+  reclaimMainCanvasFromOffscreen();
+  currentImageWidth = width;
+  currentImageHeight = height;
   canvas.width = width;
   canvas.height = height;
   if (maskCanvas) {
@@ -607,17 +715,27 @@ function setupImage(img) {
 
   const w = img.naturalWidth || img.width;
   const h = img.naturalHeight || img.height;
+  currentImageWidth = w;
+  currentImageHeight = h;
 
-  canvas.width = w;
-  canvas.height = h;
+  if (!offscreenTransferred) {
+    canvas.width = w;
+    canvas.height = h;
+  }
   splitCanvas.width = w;
   splitCanvas.height = h;
 
   els.imageDimensions.textContent = `${w} × ${h}`;
 
-  ctx.drawImage(img, 0, 0);
-  const imgData = ctx.getImageData(0, 0, w, h);
+  extractCanvas.width = w;
+  extractCanvas.height = h;
+  extractCtx.clearRect(0, 0, w, h);
+  extractCtx.drawImage(img, 0, 0);
+  const imgData = extractCtx.getImageData(0, 0, w, h);
   originalRawData = new Uint8ClampedArray(imgData.data);
+  if (!offscreenTransferred && ctx) {
+    ctx.putImageData(imgData, 0, 0);
+  }
 
   // Main Thread Processor Fallback
   const proc = createOrReuseMainProcessor(w, h);
@@ -824,6 +942,8 @@ function restoreMainThreadState() {
   if (!mainThreadProcessor) return;
   const w = mainThreadProcessor.width();
   const h = mainThreadProcessor.height();
+  currentImageWidth = w;
+  currentImageHeight = h;
   canvas.width = w;
   canvas.height = h;
   if (maskCanvas) {
@@ -836,7 +956,7 @@ function restoreMainThreadState() {
   const ptr = mainThreadProcessor.pixel_ptr();
   const len = mainThreadProcessor.pixel_len();
   const wasmMemory = new Uint8ClampedArray(wasmModule.memory.buffer, ptr, len);
-  ctx.putImageData(new ImageData(wasmMemory, w, h), 0, 0);
+  if (ctx) ctx.putImageData(new ImageData(wasmMemory, w, h), 0, 0);
 
   updateHistogram(mainThreadProcessor.get_histogram());
   updateMaskStatus(mainThreadProcessor.is_mask_enabled());
@@ -854,14 +974,18 @@ function restoreMainThreadState() {
 // 5. Render Request Loop
 let renderPending = false;
 let renderRafId = null;
+let pendingPreviewFlag = false;
 
-function requestRender() {
+function requestRender(options = {}) {
+  pendingPreviewFlag = Boolean(options.preview);
   if (renderPending) return;
   renderPending = true;
   renderRafId = requestAnimationFrame(() => {
     renderRafId = null;
     renderPending = false;
-    applyFilters();
+    const usePreview = pendingPreviewFlag;
+    pendingPreviewFlag = false;
+    applyFilters(null, usePreview);
   });
 }
 
@@ -871,10 +995,11 @@ function renderNow(historyLabel = null) {
     renderRafId = null;
   }
   renderPending = false;
-  applyFilters(historyLabel);
+  pendingPreviewFlag = false;
+  applyFilters(historyLabel, false);
 }
 
-function applyFilters(historyLabel = null) {
+function applyFilters(historyLabel = null, preview = false) {
   if (state.workerEnabled && worker && workerReady) {
     // Background Worker Pipeline (Non-blocking)
     worker.postMessage({
@@ -882,7 +1007,8 @@ function applyFilters(historyLabel = null) {
       payload: {
         state,
         curves,
-        historyLabel
+        historyLabel,
+        preview: Boolean(preview) && !historyLabel
       }
     });
   } else if (mainThreadProcessor) {
@@ -1003,15 +1129,15 @@ function runBenchmark() {
       type: "RUN_BENCHMARK",
       payload: {
         originalData: originalRawData,
-        width: canvas.width,
-        height: canvas.height,
+        width: currentImageWidth || canvas.width,
+        height: currentImageHeight || canvas.height,
         iterations: 5
       }
     });
   } else if (mainThreadProcessor) {
     const iterations = 5;
-    const w = canvas.width;
-    const h = canvas.height;
+    const w = currentImageWidth || canvas.width;
+    const h = currentImageHeight || canvas.height;
 
     // JS Loop
     const jsData = new Uint8ClampedArray(originalRawData);
@@ -1142,9 +1268,11 @@ function setupEventListeners() {
         if (worker && workerReady) {
           worker.postMessage({ type: "EXPORT_STATE" });
         } else {
+          reclaimMainCanvasFromOffscreen();
           requestRender();
         }
       } else if (worker && workerReady && mainThreadProcessor) {
+        attachOffscreenCanvasIfSupported();
         const width = mainThreadProcessor.width();
         const height = mainThreadProcessor.height();
         const currentPixels = new Uint8ClampedArray(mainThreadProcessor.get_pixels());
@@ -1281,6 +1409,43 @@ function setupEventListeners() {
     });
   }
 
+  if (els.btnExportMaskRle) {
+    els.btnExportMaskRle.addEventListener("click", () => {
+      if (state.workerEnabled && worker && workerReady) {
+        worker.postMessage({ type: "EXPORT_MASK_RLE" });
+      } else if (mainThreadProcessor) {
+        const rle = mainThreadProcessor.export_mask_rle();
+        triggerBlobDownload(new Blob([rle], { type: "application/octet-stream" }), `rust-mask-${Date.now()}.rmsk`);
+      }
+    });
+  }
+
+  if (els.maskRleUpload) {
+    els.maskRleUpload.addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      try {
+        const buf = await file.arrayBuffer();
+        if (state.workerEnabled && worker && workerReady) {
+          worker.postMessage({ type: "IMPORT_MASK_RLE", payload: { data: buf } }, [buf]);
+        } else if (mainThreadProcessor) {
+          const ok = mainThreadProcessor.import_mask_rle(new Uint8Array(buf));
+          if (!ok) {
+            alert("Failed to import .rmsk mask (invalid file or mismatched dimensions).");
+            return;
+          }
+          updateMaskStatus(mainThreadProcessor.is_mask_enabled());
+          renderMaskOverlay(mainThreadProcessor.get_mask(), mainThreadProcessor.width(), mainThreadProcessor.height());
+          requestRender();
+        }
+      } catch (err) {
+        console.error("Failed to read .rmsk file:", err);
+        alert("Failed to read .rmsk mask file.");
+      }
+    });
+  }
+
   function updateBrushCursorMetrics() {
     if (!brushCursor) return;
     const diameter = brush.radius * 2;
@@ -1296,8 +1461,10 @@ function setupEventListeners() {
   if (canvasViewEl) {
     const getImageCoords = (e) => {
       const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
+      const imgW = currentImageWidth || canvas.width;
+      const imgH = currentImageHeight || canvas.height;
+      const scaleX = imgW / rect.width;
+      const scaleY = imgH / rect.height;
       return {
         x: (e.clientX - rect.left) * scaleX,
         y: (e.clientY - rect.top) * scaleY,
@@ -1463,7 +1630,10 @@ function setupEventListeners() {
     el.addEventListener("input", (e) => {
       state[key] = parseFloat(e.target.value);
       if (valEl) valEl.textContent = `${e.target.value}${suffix}`;
-      requestRender();
+      requestRender({ preview: true });
+    });
+    el.addEventListener("change", () => {
+      renderNow();
     });
   };
 
@@ -1539,8 +1709,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchLightness = v / 100.0;
       if (els.oklchLightnessVal) els.oklchLightnessVal.textContent = v;
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchLightness.addEventListener("change", () => renderNow());
   }
   // Chroma: slider 0..300  → state 0.0..3.0
   if (els.oklchChroma) {
@@ -1548,8 +1719,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchChroma = v / 100.0;
       if (els.oklchChromaVal) els.oklchChromaVal.textContent = (v / 100).toFixed(2);
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchChroma.addEventListener("change", () => renderNow());
   }
   // Hue Rotation: slider -180..180 → state degrees
   if (els.oklchHueRotation) {
@@ -1557,8 +1729,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchHueRotation = v;
       if (els.oklchHueRotationVal) els.oklchHueRotationVal.textContent = `${v}°`;
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchHueRotation.addEventListener("change", () => renderNow());
   }
   // Selective Hue Center: slider 0..360 → state degrees
   if (els.oklchSelHueCenter) {
@@ -1566,8 +1739,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchSelHueCenter = v;
       if (els.oklchSelHueCenterVal) els.oklchSelHueCenterVal.textContent = `${v}°`;
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchSelHueCenter.addEventListener("change", () => renderNow());
   }
   // Selective Hue Range: slider 0..90 → state degrees
   if (els.oklchSelHueRange) {
@@ -1575,8 +1749,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchSelHueRange = v;
       if (els.oklchSelHueRangeVal) els.oklchSelHueRangeVal.textContent = `${v}°`;
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchSelHueRange.addEventListener("change", () => renderNow());
   }
   // Selective Chroma Boost: slider 0..300 → state 0.0..3.0
   if (els.oklchSelChromaBoost) {
@@ -1584,8 +1759,9 @@ function setupEventListeners() {
       const v = parseFloat(e.target.value);
       state.oklchSelChromaBoost = v / 100.0;
       if (els.oklchSelChromaBoostVal) els.oklchSelChromaBoostVal.textContent = (v / 100).toFixed(2);
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.oklchSelChromaBoost.addEventListener("change", () => renderNow());
   }
   // Reset OKLCH button
   if (els.resetOklch) {
@@ -1704,8 +1880,12 @@ function setupEventListeners() {
       mainThreadProcessor.push_history("Rotate 90° CW");
       const newW = mainThreadProcessor.width();
       const newH = mainThreadProcessor.height();
-      canvas.width = newW;
-      canvas.height = newH;
+      currentImageWidth = newW;
+      currentImageHeight = newH;
+      if (!offscreenTransferred) {
+        canvas.width = newW;
+        canvas.height = newH;
+      }
       if (maskCanvas) {
         maskCanvas.width = newW;
         maskCanvas.height = newH;
@@ -1795,8 +1975,9 @@ function setupEventListeners() {
       } else if (mainThreadProcessor) {
         mainThreadProcessor.set_3d_lut_intensity(val);
       }
-      requestRender();
+      requestRender({ preview: true });
     });
+    els.sliderLutIntensity.addEventListener("change", () => renderNow());
   }
 
   // 3D LUT Upload
@@ -1918,12 +2099,39 @@ function setupEventListeners() {
     renderNow("Reset Parameters");
   });
 
-  // Export
+  // Export Format & Multi-Format Export (PNG / JPEG / WebP)
+  if (els.exportFormat && els.exportQualityWrap) {
+    const syncExportFormatUi = () => {
+      const lossy = els.exportFormat.value === "image/jpeg" || els.exportFormat.value === "image/webp";
+      els.exportQualityWrap.style.display = lossy ? "inline-flex" : "none";
+    };
+    els.exportFormat.addEventListener("change", syncExportFormatUi);
+    syncExportFormatUi();
+  }
+  if (els.sliderExportQuality && els.valExportQuality) {
+    els.sliderExportQuality.addEventListener("input", (e) => {
+      els.valExportQuality.textContent = `${e.target.value}%`;
+    });
+  }
+
   els.btnDownload.addEventListener("click", () => {
-    const link = document.createElement("a");
-    link.download = `rust-filtered-${Date.now()}.png`;
-    link.href = canvas.toDataURL("image/png");
-    link.click();
+    const mimeType = els.exportFormat ? els.exportFormat.value : "image/png";
+    const quality = els.sliderExportQuality ? parseInt(els.sliderExportQuality.value, 10) / 100 : 0.92;
+    const ext = mimeToExtension(mimeType);
+
+    if (state.workerEnabled && worker && workerReady) {
+      worker.postMessage({ type: "EXPORT_IMAGE", payload: { mimeType, quality } });
+    } else if (!offscreenTransferred) {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) {
+            triggerBlobDownload(blob, `rust-filtered-${Date.now()}.${ext}`);
+          }
+        },
+        mimeType,
+        quality
+      );
+    }
   });
 
   // Benchmark

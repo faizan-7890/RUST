@@ -205,6 +205,23 @@ impl ImageProcessor {
         masks::invert_mask(&mut self.mask_pixels);
     }
 
+    /// Exports the 8-bit alpha mask as an `"RMSK"` RLE-compressed byte buffer.
+    pub fn export_mask_rle(&self) -> Vec<u8> {
+        masks::compress_mask_rle(&self.mask_pixels)
+    }
+
+    /// Imports an `"RMSK"` RLE-compressed mask buffer matching current image dimensions.
+    pub fn import_mask_rle(&mut self, data: &[u8]) -> bool {
+        match masks::decompress_mask_rle(data, self.mask_pixels.len()) {
+            Ok(decoded) => {
+                self.mask_pixels = decoded;
+                self.mask_enabled = self.mask_pixels.iter().any(|&v| v > 0);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Draws a smooth interpolated brush stroke on the alpha mask between (x0, y0) and (x1, y1).
     pub fn draw_brush_stroke(
         &mut self,

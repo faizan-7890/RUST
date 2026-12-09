@@ -67,7 +67,18 @@
             <button class="btn-tool" id="btnFlipV" title="Flip Vertical">↕️ Flip V</button>
             <button class="btn-tool" id="btnRotate90" title="Rotate 90°">🔄 90°</button>
             <button class="btn-tool" id="btnReset">↩️ Reset</button>
-            <button class="btn-tool btn-primary" id="btnDownload">💾 Export</button>
+            <div class="export-controls">
+              <select class="export-select" id="exportFormat" title="Export Image Format">
+                <option value="image/png">PNG</option>
+                <option value="image/jpeg">JPEG</option>
+                <option value="image/webp">WebP</option>
+              </select>
+              <div class="export-quality-wrap" id="exportQualityWrap" style="display: none;">
+                <input type="range" id="sliderExportQuality" min="10" max="100" value="92" title="Export Quality">
+                <span id="valExportQuality">92%</span>
+              </div>
+              <button class="btn-tool btn-primary" id="btnDownload">💾 Export</button>
+            </div>
           </div>
         </div>
 
@@ -177,6 +188,13 @@
           <div class="preset-grid">
             <button class="btn-tool" id="btnClearMask">Clear Mask</button>
             <button class="btn-tool" id="btnInvertMask">Invert Mask</button>
+          </div>
+          <div class="preset-grid mt-1">
+            <button class="btn-tool" id="btnExportMaskRle" title="Export RLE-compressed .rmsk mask">📦 Save .RMSK</button>
+            <label class="btn-tool file-btn" for="maskRleUpload" title="Import RLE-compressed .rmsk mask">
+              <span>📂 Load .RMSK</span>
+              <input type="file" id="maskRleUpload" accept=".rmsk">
+            </label>
           </div>
         </div>
 
