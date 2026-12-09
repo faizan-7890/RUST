@@ -6,8 +6,7 @@ export default defineConfig({
   base: "./",
   plugins: [wasm(), topLevelAwait()],
   worker: {
-    format: "es",
-    plugins: () => [wasm(), topLevelAwait()]
+    format: "es"
   },
   server: {
     port: 3000,
