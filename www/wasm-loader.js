@@ -28,18 +28,26 @@ export async function loadWasmPackage() {
   const simdSupported = detectSimdSupport();
 
   if (simdSupported) {
-    try {
-      const simdUrl = new URL("./pkg-simd/wasm_image_processor.js", import.meta.url).href;
-      const pkg = await import(/* @vite-ignore */ simdUrl);
-      const wasmModule = await pkg.default();
-      return {
-        ...pkg,
-        wasmModule,
-        simdSupported: true,
-        variant: "simd",
-      };
-    } catch {
-      // Fall back to baseline bundle if pkg-simd has not been built or fails to load
+    // In Vite production builds chunks live under `/assets/`, while in dev they live at root.
+    const inAssets = import.meta.url.includes("/assets/");
+    const simdCandidates = inAssets
+      ? ["../pkg-simd/wasm_image_processor.js", "./pkg-simd/wasm_image_processor.js"]
+      : ["./pkg-simd/wasm_image_processor.js", "../pkg-simd/wasm_image_processor.js"];
+
+    for (const relPath of simdCandidates) {
+      try {
+        const simdUrl = new URL(relPath, import.meta.url).href;
+        const pkg = await import(/* @vite-ignore */ simdUrl);
+        const wasmModule = await pkg.default();
+        return {
+          ...pkg,
+          wasmModule,
+          simdSupported: true,
+          variant: "simd",
+        };
+      } catch {
+        // Try next candidate or fall back to baseline bundle
+      }
     }
   }
 

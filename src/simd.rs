@@ -269,7 +269,7 @@ pub fn simd_unsharp_mask(buffer: &mut [u8], blurred: &[u8], amount: f32, thresho
 
         // Scalar remainder pass for trailing 1-3 pixels
         let rem_b = chunks_buf.into_remainder();
-        let rem_bl = chunks_blur.into_remainder();
+        let rem_bl = chunks_blur.remainder();
         for (orig, blur) in rem_b.chunks_exact_mut(4).zip(rem_bl.chunks_exact(4)) {
             for c in 0..3 {
                 let d = orig[c] as i32 - blur[c] as i32;
@@ -389,8 +389,8 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
         }
 
         let rem_c = chunks_curr.into_remainder();
-        let rem_b = chunks_base.into_remainder();
-        let rem_m = chunks_mask.into_remainder();
+        let rem_b = chunks_base.remainder();
+        let rem_m = chunks_mask.remainder();
 
         for ((chunk_c, chunk_b), &m) in rem_c.chunks_exact_mut(4).zip(rem_b.chunks_exact(4)).zip(rem_m.iter()) {
             if m == 255 {
