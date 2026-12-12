@@ -131,7 +131,9 @@ pub fn draw_brush_line(
 
     // Spacing between stamps: 25% of radius, capped to prevent excessive work on extreme coordinates
     let step_size = (radius * 0.25).max(1.0);
-    let max_steps = (width.max(height) as usize).saturating_mul(4).clamp(1, 16_384);
+    let max_steps = (width.max(height) as usize)
+        .saturating_mul(4)
+        .clamp(1, 16_384);
     let steps = ((dist / step_size).ceil() as usize).min(max_steps);
 
     if steps <= 1 {
@@ -186,9 +188,12 @@ pub fn composite_with_mask(current: &mut [u8], base: &[u8], mask: &[u8]) {
             let m_u32 = m as u32;
             let inv_m = 255 - m_u32;
 
-            chunk_curr[0] = ((m_u32 * chunk_curr[0] as u32 + inv_m * chunk_base[0] as u32 + 127) / 255) as u8;
-            chunk_curr[1] = ((m_u32 * chunk_curr[1] as u32 + inv_m * chunk_base[1] as u32 + 127) / 255) as u8;
-            chunk_curr[2] = ((m_u32 * chunk_curr[2] as u32 + inv_m * chunk_base[2] as u32 + 127) / 255) as u8;
+            chunk_curr[0] =
+                ((m_u32 * chunk_curr[0] as u32 + inv_m * chunk_base[0] as u32 + 127) / 255) as u8;
+            chunk_curr[1] =
+                ((m_u32 * chunk_curr[1] as u32 + inv_m * chunk_base[1] as u32 + 127) / 255) as u8;
+            chunk_curr[2] =
+                ((m_u32 * chunk_curr[2] as u32 + inv_m * chunk_base[2] as u32 + 127) / 255) as u8;
         }
     }
 }
@@ -247,7 +252,8 @@ pub fn decompress_mask_rle(encoded: &[u8], expected_len: usize) -> Result<Vec<u8
     if &encoded[0..4] != RLE_MAGIC {
         return Err("Invalid mask RLE magic header".to_string());
     }
-    let declared_len = u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]) as usize;
+    let declared_len =
+        u32::from_le_bytes([encoded[4], encoded[5], encoded[6], encoded[7]]) as usize;
     if declared_len != expected_len {
         return Err(format!(
             "Mask RLE length mismatch: expected {expected_len}, got {declared_len}"
