@@ -1,13 +1,13 @@
-mod utils;
-mod filters;
 mod convolutions;
-mod transform;
-pub mod simd;
-pub mod masks;
-pub mod lut3d;
-pub mod lens;
+mod filters;
 pub mod history;
+pub mod lens;
+pub mod lut3d;
+pub mod masks;
 pub mod oklch;
+pub mod simd;
+mod transform;
+mod utils;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
@@ -351,7 +351,13 @@ impl ImageProcessor {
         if !radius.is_finite() || !intensity.is_finite() {
             return;
         }
-        filters::apply_vignette(&mut self.current_pixels, self.width, self.height, radius, intensity);
+        filters::apply_vignette(
+            &mut self.current_pixels,
+            self.width,
+            self.height,
+            radius,
+            intensity,
+        );
     }
 
     // --- Spatial Convolutions & Edge Preserving Filters ---
@@ -390,10 +396,27 @@ impl ImageProcessor {
             let len = self.current_pixels.len();
             self.scratch_pixels.resize(len, 0);
             self.scratch_pixels.copy_from_slice(&self.current_pixels);
-            convolutions::apply_gaussian_blur(&mut self.scratch_pixels, self.width, self.height, sigma);
-            simd::simd_unsharp_mask(&mut self.current_pixels, &self.scratch_pixels, amount, threshold);
+            convolutions::apply_gaussian_blur(
+                &mut self.scratch_pixels,
+                self.width,
+                self.height,
+                sigma,
+            );
+            simd::simd_unsharp_mask(
+                &mut self.current_pixels,
+                &self.scratch_pixels,
+                amount,
+                threshold,
+            );
         } else {
-            convolutions::apply_unsharp_mask(&mut self.current_pixels, self.width, self.height, sigma, amount, threshold);
+            convolutions::apply_unsharp_mask(
+                &mut self.current_pixels,
+                self.width,
+                self.height,
+                sigma,
+                amount,
+                threshold,
+            );
         }
     }
 
@@ -401,20 +424,36 @@ impl ImageProcessor {
         if !spatial_sigma.is_finite() || !range_sigma.is_finite() {
             return;
         }
-        convolutions::apply_bilateral_filter(&mut self.current_pixels, self.width, self.height, spatial_sigma, range_sigma);
+        convolutions::apply_bilateral_filter(
+            &mut self.current_pixels,
+            self.width,
+            self.height,
+            spatial_sigma,
+            range_sigma,
+        );
     }
 
     pub fn emboss(&mut self) {
         let len = self.current_pixels.len();
         self.scratch_pixels.resize(len, 0);
-        convolutions::apply_emboss(&self.current_pixels, &mut self.scratch_pixels, self.width, self.height);
+        convolutions::apply_emboss(
+            &self.current_pixels,
+            &mut self.scratch_pixels,
+            self.width,
+            self.height,
+        );
         self.current_pixels.copy_from_slice(&self.scratch_pixels);
     }
 
     pub fn sobel_edges(&mut self) {
         let len = self.current_pixels.len();
         self.scratch_pixels.resize(len, 0);
-        convolutions::apply_sobel(&self.current_pixels, &mut self.scratch_pixels, self.width, self.height);
+        convolutions::apply_sobel(
+            &self.current_pixels,
+            &mut self.scratch_pixels,
+            self.width,
+            self.height,
+        );
         self.current_pixels.copy_from_slice(&self.scratch_pixels);
     }
 
@@ -551,7 +590,15 @@ impl ImageProcessor {
         if !k1.is_finite() || !k2.is_finite() {
             return;
         }
-        lens::apply_lens_optics_in_place(&mut self.current_pixels, self.width, self.height, k1, k2, 0.0, 0.0);
+        lens::apply_lens_optics_in_place(
+            &mut self.current_pixels,
+            self.width,
+            self.height,
+            k1,
+            k2,
+            0.0,
+            0.0,
+        );
     }
 
     /// Applies lateral chromatic aberration with wavelength dispersion and prism angle offset.
@@ -559,15 +606,32 @@ impl ImageProcessor {
         if !amount.is_finite() || !angle_deg.is_finite() {
             return;
         }
-        lens::apply_lens_optics_in_place(&mut self.current_pixels, self.width, self.height, 0.0, 0.0, amount, angle_deg);
+        lens::apply_lens_optics_in_place(
+            &mut self.current_pixels,
+            self.width,
+            self.height,
+            0.0,
+            0.0,
+            amount,
+            angle_deg,
+        );
     }
 
     /// Applies combined Brown-Conrady radial lens distortion and chromatic aberration in a single pass.
     pub fn lens_optics(&mut self, k1: f32, k2: f32, ca_amount: f32, ca_angle_deg: f32) {
-        if !k1.is_finite() || !k2.is_finite() || !ca_amount.is_finite() || !ca_angle_deg.is_finite() {
+        if !k1.is_finite() || !k2.is_finite() || !ca_amount.is_finite() || !ca_angle_deg.is_finite()
+        {
             return;
         }
-        lens::apply_lens_optics_in_place(&mut self.current_pixels, self.width, self.height, k1, k2, ca_amount, ca_angle_deg);
+        lens::apply_lens_optics_in_place(
+            &mut self.current_pixels,
+            self.width,
+            self.height,
+            k1,
+            k2,
+            ca_amount,
+            ca_angle_deg,
+        );
     }
 
     // --- In-Wasm Undo / Redo History Engine ---
@@ -719,7 +783,8 @@ impl ImageProcessor {
         self.reset_to_base();
 
         // 1. Monotone Cubic Spline Tone Curves
-        if master_lut.len() == 256 && r_lut.len() == 256 && g_lut.len() == 256 && b_lut.len() == 256 {
+        if master_lut.len() == 256 && r_lut.len() == 256 && g_lut.len() == 256 && b_lut.len() == 256
+        {
             filters::apply_tone_curves(&mut self.current_pixels, master_lut, r_lut, g_lut, b_lut);
         }
 
@@ -761,7 +826,13 @@ impl ImageProcessor {
             }
         }
         if vignette_intensity > 0.01 {
-            filters::apply_vignette(&mut self.current_pixels, self.width, self.height, 1.2, vignette_intensity);
+            filters::apply_vignette(
+                &mut self.current_pixels,
+                self.width,
+                self.height,
+                1.2,
+                vignette_intensity,
+            );
         }
 
         // 2b. Cinematic 3D Look-Up Table (LUT)
@@ -773,15 +844,32 @@ impl ImageProcessor {
 
         // 3. Edge-Preserving Denoising & Spatial Convolutions
         if bilateral_spatial > 0.1 && bilateral_range > 0.1 {
-            convolutions::apply_bilateral_filter(&mut self.current_pixels, self.width, self.height, bilateral_spatial, bilateral_range);
+            convolutions::apply_bilateral_filter(
+                &mut self.current_pixels,
+                self.width,
+                self.height,
+                bilateral_spatial,
+                bilateral_range,
+            );
         }
         if blur_sigma > 0.1 {
-            convolutions::apply_gaussian_blur(&mut self.current_pixels, self.width, self.height, blur_sigma);
+            convolutions::apply_gaussian_blur(
+                &mut self.current_pixels,
+                self.width,
+                self.height,
+                blur_sigma,
+            );
         }
         if sharpen_val > 0.05 {
             let len = self.current_pixels.len();
             self.scratch_pixels.resize(len, 0);
-            convolutions::apply_sharpen(&self.current_pixels, &mut self.scratch_pixels, self.width, self.height, sharpen_val);
+            convolutions::apply_sharpen(
+                &self.current_pixels,
+                &mut self.scratch_pixels,
+                self.width,
+                self.height,
+                sharpen_val,
+            );
             self.current_pixels.copy_from_slice(&self.scratch_pixels);
         }
         if unsharp_amount > 0.05 && unsharp_radius > 0.1 {
@@ -789,10 +877,27 @@ impl ImageProcessor {
                 let len = self.current_pixels.len();
                 self.scratch_pixels.resize(len, 0);
                 self.scratch_pixels.copy_from_slice(&self.current_pixels);
-                convolutions::apply_gaussian_blur(&mut self.scratch_pixels, self.width, self.height, unsharp_radius);
-                simd::simd_unsharp_mask(&mut self.current_pixels, &self.scratch_pixels, unsharp_amount, 2);
+                convolutions::apply_gaussian_blur(
+                    &mut self.scratch_pixels,
+                    self.width,
+                    self.height,
+                    unsharp_radius,
+                );
+                simd::simd_unsharp_mask(
+                    &mut self.current_pixels,
+                    &self.scratch_pixels,
+                    unsharp_amount,
+                    2,
+                );
             } else {
-                convolutions::apply_unsharp_mask(&mut self.current_pixels, self.width, self.height, unsharp_radius, unsharp_amount, 2);
+                convolutions::apply_unsharp_mask(
+                    &mut self.current_pixels,
+                    self.width,
+                    self.height,
+                    unsharp_radius,
+                    unsharp_amount,
+                    2,
+                );
             }
         }
 
@@ -812,9 +917,17 @@ impl ImageProcessor {
         // 4. Selective Mask Alpha Blending (if active)
         if self.mask_enabled {
             if self.use_simd {
-                simd::simd_mask_composite(&mut self.current_pixels, &self.base_pixels, &self.mask_pixels);
+                simd::simd_mask_composite(
+                    &mut self.current_pixels,
+                    &self.base_pixels,
+                    &self.mask_pixels,
+                );
             } else {
-                masks::composite_with_mask(&mut self.current_pixels, &self.base_pixels, &self.mask_pixels);
+                masks::composite_with_mask(
+                    &mut self.current_pixels,
+                    &self.base_pixels,
+                    &self.mask_pixels,
+                );
             }
         }
     }
@@ -861,4 +974,3 @@ impl ImageProcessor {
         );
     }
 }
-

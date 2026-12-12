@@ -94,21 +94,13 @@ pub fn apply_sharpen(src: &[u8], dst: &mut [u8], width: u32, height: u32, intens
     }
     let center = 1.0 + 4.0 * intensity;
     let edge = -intensity;
-    let kernel = [
-        0.0, edge, 0.0,
-        edge, center, edge,
-        0.0, edge, 0.0,
-    ];
+    let kernel = [0.0, edge, 0.0, edge, center, edge, 0.0, edge, 0.0];
     apply_kernel_3x3(src, dst, width, height, &kernel, 1.0, 0.0);
 }
 
 /// Applies Emboss filter.
 pub fn apply_emboss(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
-    let kernel = [
-        -2.0, -1.0,  0.0,
-        -1.0,  1.0,  1.0,
-         0.0,  1.0,  2.0,
-    ];
+    let kernel = [-2.0, -1.0, 0.0, -1.0, 1.0, 1.0, 0.0, 1.0, 2.0];
     apply_kernel_3x3(src, dst, width, height, &kernel, 1.0, 0.0);
 }
 
@@ -216,7 +208,13 @@ pub fn apply_gaussian_blur(buffer: &mut [u8], width: u32, height: u32, sigma: f3
 /// Applies Edge-Preserving Bilateral Filter for skin smoothing and noise reduction.
 /// `spatial_sigma`: Geometric spread of spatial Gaussian (typically 1.0 - 5.0).
 /// `range_sigma`: Color/photometric distance tolerance (typically 15.0 - 80.0).
-pub fn apply_bilateral_filter(buffer: &mut [u8], width: u32, height: u32, spatial_sigma: f32, range_sigma: f32) {
+pub fn apply_bilateral_filter(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    spatial_sigma: f32,
+    range_sigma: f32,
+) {
     if !spatial_sigma.is_finite()
         || !range_sigma.is_finite()
         || spatial_sigma <= 0.1
@@ -320,7 +318,14 @@ pub fn apply_bilateral_filter(buffer: &mut [u8], width: u32, height: u32, spatia
 /// `amount`: Sharpening intensity multiplier (typically 0.5 - 3.0).
 /// `sigma`: Gaussian blur radius for high-pass frequency separation.
 /// `threshold`: Minimum tonal difference before edge enhancement triggers (0 - 20).
-pub fn apply_unsharp_mask(buffer: &mut [u8], width: u32, height: u32, sigma: f32, amount: f32, threshold: u8) {
+pub fn apply_unsharp_mask(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    sigma: f32,
+    amount: f32,
+    threshold: u8,
+) {
     if !sigma.is_finite() || !amount.is_finite() || amount <= 0.01 || sigma <= 0.1 {
         return;
     }
@@ -335,7 +340,10 @@ pub fn apply_unsharp_mask(buffer: &mut [u8], width: u32, height: u32, sigma: f32
     apply_gaussian_blur(&mut blurred, width, height, sigma);
 
     let thresh = threshold as i32;
-    for (orig_chunk, blur_chunk) in buffer[..expected].chunks_exact_mut(4).zip(blurred.chunks_exact(4)) {
+    for (orig_chunk, blur_chunk) in buffer[..expected]
+        .chunks_exact_mut(4)
+        .zip(blurred.chunks_exact(4))
+    {
         for c in 0..3 {
             let orig_val = orig_chunk[c] as i32;
             let blur_val = blur_chunk[c] as i32;
@@ -358,16 +366,8 @@ pub fn apply_sobel(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
         return;
     }
 
-    let gx = [
-        -1.0, 0.0, 1.0,
-        -2.0, 0.0, 2.0,
-        -1.0, 0.0, 1.0,
-    ];
-    let gy = [
-        -1.0, -2.0, -1.0,
-         0.0,  0.0,  0.0,
-         1.0,  2.0,  1.0,
-    ];
+    let gx = [-1.0, 0.0, 1.0, -2.0, 0.0, 2.0, -1.0, 0.0, 1.0];
+    let gy = [-1.0, -2.0, -1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 1.0];
 
     let w = width as usize;
     let h = height as usize;
@@ -379,9 +379,12 @@ pub fn apply_sobel(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
         let row_off = y * w;
         for x in 0..w {
             let x_isize = x as isize;
-            let mut r_gx = 0.0; let mut r_gy = 0.0;
-            let mut g_gx = 0.0; let mut g_gy = 0.0;
-            let mut b_gx = 0.0; let mut b_gy = 0.0;
+            let mut r_gx = 0.0;
+            let mut r_gy = 0.0;
+            let mut g_gx = 0.0;
+            let mut g_gy = 0.0;
+            let mut b_gx = 0.0;
+            let mut b_gy = 0.0;
 
             let mut k_idx = 0;
             for ky in -1..=1 {
@@ -398,9 +401,12 @@ pub fn apply_sobel(src: &[u8], dst: &mut [u8], width: u32, height: u32) {
                     let kx_w = gx[k_idx];
                     let ky_w = gy[k_idx];
 
-                    r_gx += r * kx_w; r_gy += r * ky_w;
-                    g_gx += g * kx_w; g_gy += g * ky_w;
-                    b_gx += b * kx_w; b_gy += b * ky_w;
+                    r_gx += r * kx_w;
+                    r_gy += r * ky_w;
+                    g_gx += g * kx_w;
+                    g_gy += g * ky_w;
+                    b_gx += b * kx_w;
+                    b_gy += b * ky_w;
 
                     k_idx += 1;
                 }

@@ -55,7 +55,11 @@ pub fn generate_spline_lut(points: &[f32]) -> Vec<u8> {
     for i in 0..n - 1 {
         dx[i] = pts[i + 1].0 - pts[i].0;
         dy[i] = pts[i + 1].1 - pts[i].1;
-        slopes[i] = if dx[i].abs() > 1e-6 { dy[i] / dx[i] } else { 0.0 };
+        slopes[i] = if dx[i].abs() > 1e-6 {
+            dy[i] / dx[i]
+        } else {
+            0.0
+        };
     }
 
     // Tangents initialization
@@ -259,11 +263,9 @@ pub fn apply_hue_rotate(buffer: &mut [u8], angle_deg: f32) {
         0.213 + cos_a * 0.787 - sin_a * 0.213,
         0.715 - cos_a * 0.715 - sin_a * 0.715,
         0.072 - cos_a * 0.072 + sin_a * 0.928,
-
         0.213 - cos_a * 0.213 + sin_a * 0.143,
         0.715 + cos_a * 0.285 + sin_a * 0.140,
         0.072 - cos_a * 0.072 - sin_a * 0.283,
-
         0.213 - cos_a * 0.213 - sin_a * 0.787,
         0.715 - cos_a * 0.715 + sin_a * 0.715,
         0.072 + cos_a * 0.928 + sin_a * 0.072,
@@ -286,7 +288,11 @@ pub fn apply_hue_rotate(buffer: &mut [u8], angle_deg: f32) {
 
 /// Applies non-linear gamma correction using a 256-value Lookup Table (LUT).
 pub fn apply_gamma(buffer: &mut [u8], gamma: f32) {
-    if buffer.len() % 4 != 0 || !gamma.is_finite() || (gamma - 1.0).abs() < f32::EPSILON || gamma <= 0.0 {
+    if buffer.len() % 4 != 0
+        || !gamma.is_finite()
+        || (gamma - 1.0).abs() < f32::EPSILON
+        || gamma <= 0.0
+    {
         return;
     }
     let gamma = gamma.clamp(0.01, 100.0);
@@ -309,7 +315,8 @@ pub fn apply_threshold(buffer: &mut [u8], threshold: u8) {
         return;
     }
     for chunk in buffer.chunks_exact_mut(4) {
-        let lum = (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as u8;
+        let lum =
+            (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as u8;
         let val = if lum >= threshold { 255 } else { 0 };
         chunk[0] = val;
         chunk[1] = val;
@@ -397,10 +404,7 @@ pub fn apply_vignette(buffer: &mut [u8], width: u32, height: u32, radius: f32, i
 
 /// Adjusts individual color balance channels.
 pub fn apply_color_balance(buffer: &mut [u8], r_shift: f32, g_shift: f32, b_shift: f32) {
-    if buffer.len() % 4 != 0
-        || !r_shift.is_finite()
-        || !g_shift.is_finite()
-        || !b_shift.is_finite()
+    if buffer.len() % 4 != 0 || !r_shift.is_finite() || !g_shift.is_finite() || !b_shift.is_finite()
     {
         return;
     }
@@ -419,7 +423,8 @@ pub fn compute_histogram(buffer: &[u8]) -> Vec<u32> {
         let r = chunk[0] as usize;
         let g = chunk[1] as usize;
         let b = chunk[2] as usize;
-        let luma = (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as usize;
+        let luma =
+            (0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32) as usize;
 
         bins[r] += 1;
         bins[256 + g] += 1;

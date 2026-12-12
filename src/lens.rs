@@ -20,8 +20,16 @@ fn sample_bilinear_channel(
     let max_x = (w - 1) as f32;
     let max_y = (h - 1) as f32;
 
-    let x_clamped = if x.is_finite() { x.clamp(0.0, max_x) } else { 0.0 };
-    let y_clamped = if y.is_finite() { y.clamp(0.0, max_y) } else { 0.0 };
+    let x_clamped = if x.is_finite() {
+        x.clamp(0.0, max_x)
+    } else {
+        0.0
+    };
+    let y_clamped = if y.is_finite() {
+        y.clamp(0.0, max_y)
+    } else {
+        0.0
+    };
 
     let x0 = (x_clamped.floor() as i64).clamp(0, w as i64 - 1) as usize;
     let y0 = (y_clamped.floor() as i64).clamp(0, h as i64 - 1) as usize;
@@ -41,10 +49,7 @@ fn sample_bilinear_channel(
     let v01 = buffer[idx01] as f32;
     let v11 = buffer[idx11] as f32;
 
-    (1.0 - s) * (1.0 - t) * v00
-        + s * (1.0 - t) * v10
-        + (1.0 - s) * t * v01
-        + s * t * v11
+    (1.0 - s) * (1.0 - t) * v00 + s * (1.0 - t) * v10 + (1.0 - s) * t * v01 + s * t * v11
 }
 
 /// Applies combined Brown-Conrady radial lens distortion and lateral chromatic dispersion in a single pass.
@@ -150,9 +155,12 @@ pub fn apply_lens_optics(
                 dst[dst_idx + 3] = a_sample.round().clamp(0.0, 255.0) as u8;
             } else {
                 // Radial geometric distortion only (all RGBA channels sample identical coordinates)
-                let r_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 0);
-                let g_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 1);
-                let b_sample = sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 2);
+                let r_sample =
+                    sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 0);
+                let g_sample =
+                    sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 1);
+                let b_sample =
+                    sample_bilinear_channel(src, width, height, src_x_base, src_y_base, 2);
 
                 dst[dst_idx] = r_sample.round().clamp(0.0, 255.0) as u8;
                 dst[dst_idx + 1] = g_sample.round().clamp(0.0, 255.0) as u8;
@@ -195,7 +203,16 @@ pub fn apply_lens_optics_in_place(
         return;
     }
     let src = buffer[..expected].to_vec();
-    apply_lens_optics(&src, &mut buffer[..expected], width, height, k1, k2, ca_amount, ca_angle_deg);
+    apply_lens_optics(
+        &src,
+        &mut buffer[..expected],
+        width,
+        height,
+        k1,
+        k2,
+        ca_amount,
+        ca_angle_deg,
+    );
 }
 
 #[cfg(test)]
