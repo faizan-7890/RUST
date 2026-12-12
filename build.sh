@@ -32,7 +32,7 @@ done
 cd "$ROOT_DIR"
 
 echo "Building baseline WebAssembly package -> www/pkg"
-wasm-pack build --target web --out-dir www/pkg
+RUSTFLAGS="-C target-feature=-simd128" wasm-pack build --target web --out-dir www/pkg
 
 echo "Building SIMD128 WebAssembly package -> www/pkg-simd"
 RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128" \

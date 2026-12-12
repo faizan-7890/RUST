@@ -78,9 +78,15 @@ impl Lut3D {
                     title = rest.trim_matches('"').to_string();
                 }
                 "DOMAIN_MIN" => {
-                    let r_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
-                    let g_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
-                    let b_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    let r_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    let g_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
+                    let b_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MIN".to_string())?;
                     if parts.next().is_some() {
                         return Err("Unexpected extra arguments for DOMAIN_MIN".to_string());
                     }
@@ -93,9 +99,15 @@ impl Lut3D {
                     domain_min = [r, g, b];
                 }
                 "DOMAIN_MAX" => {
-                    let r_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
-                    let g_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
-                    let b_s = parts.next().ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    let r_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    let g_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
+                    let b_s = parts
+                        .next()
+                        .ok_or_else(|| "Invalid DOMAIN_MAX".to_string())?;
                     if parts.next().is_some() {
                         return Err("Unexpected extra arguments for DOMAIN_MAX".to_string());
                     }
@@ -118,9 +130,15 @@ impl Lut3D {
                     if parts.next().is_some() {
                         return Err(format!("Unexpected extra token on line: {}", trimmed));
                     }
-                    let r = first.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
-                    let g = g_s.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
-                    let b = b_s.parse::<f32>().map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    let r = first
+                        .parse::<f32>()
+                        .map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    let g = g_s
+                        .parse::<f32>()
+                        .map_err(|e| format!("Invalid LUT float: {}", e))?;
+                    let b = b_s
+                        .parse::<f32>()
+                        .map_err(|e| format!("Invalid LUT float: {}", e))?;
                     if !r.is_finite() || !g.is_finite() || !b.is_finite() {
                         return Err("Non-finite float value in LUT table".to_string());
                     }
@@ -133,7 +151,9 @@ impl Lut3D {
 
         for c in 0..3 {
             if domain_max[c] <= domain_min[c] {
-                return Err("Invalid LUT domain: DOMAIN_MAX must be greater than DOMAIN_MIN".to_string());
+                return Err(
+                    "Invalid LUT domain: DOMAIN_MAX must be greater than DOMAIN_MIN".to_string(),
+                );
             }
         }
 
@@ -244,14 +264,32 @@ impl Lut3D {
         let w011 = inv_u * v * w;
         let w111 = u * v * w;
 
-        let out_r = c000.0 * w000 + c100.0 * w100 + c010.0 * w010 + c110.0 * w110
-            + c001.0 * w001 + c101.0 * w101 + c011.0 * w011 + c111.0 * w111;
+        let out_r = c000.0 * w000
+            + c100.0 * w100
+            + c010.0 * w010
+            + c110.0 * w110
+            + c001.0 * w001
+            + c101.0 * w101
+            + c011.0 * w011
+            + c111.0 * w111;
 
-        let out_g = c000.1 * w000 + c100.1 * w100 + c010.1 * w010 + c110.1 * w110
-            + c001.1 * w001 + c101.1 * w101 + c011.1 * w011 + c111.1 * w111;
+        let out_g = c000.1 * w000
+            + c100.1 * w100
+            + c010.1 * w010
+            + c110.1 * w110
+            + c001.1 * w001
+            + c101.1 * w101
+            + c011.1 * w011
+            + c111.1 * w111;
 
-        let out_b = c000.2 * w000 + c100.2 * w100 + c010.2 * w010 + c110.2 * w110
-            + c001.2 * w001 + c101.2 * w101 + c011.2 * w011 + c111.2 * w111;
+        let out_b = c000.2 * w000
+            + c100.2 * w100
+            + c010.2 * w010
+            + c110.2 * w110
+            + c001.2 * w001
+            + c101.2 * w101
+            + c011.2 * w011
+            + c111.2 * w111;
 
         (out_r, out_g, out_b)
     }
@@ -272,9 +310,12 @@ impl Lut3D {
                     let shadow_weight = (1.0 - lum).powf(1.4);
                     let highlight_weight = lum.powf(1.2);
 
-                    let r_out = (r_in + 0.25 * highlight_weight - 0.05 * shadow_weight).clamp(0.0, 1.0);
-                    let g_out = (g_in + 0.08 * highlight_weight + 0.05 * shadow_weight).clamp(0.0, 1.0);
-                    let b_out = (b_in - 0.15 * highlight_weight + 0.25 * shadow_weight).clamp(0.0, 1.0);
+                    let r_out =
+                        (r_in + 0.25 * highlight_weight - 0.05 * shadow_weight).clamp(0.0, 1.0);
+                    let g_out =
+                        (g_in + 0.08 * highlight_weight + 0.05 * shadow_weight).clamp(0.0, 1.0);
+                    let b_out =
+                        (b_in - 0.15 * highlight_weight + 0.25 * shadow_weight).clamp(0.0, 1.0);
 
                     let idx = (z * size * size + y * size + x) * 3;
                     lut.data[idx] = r_out;
@@ -344,7 +385,8 @@ impl Lut3D {
 
 /// Applies 3D Look-Up Table to an RGBA pixel buffer with variable blend intensity.
 pub fn apply_3d_lut(buffer: &mut [u8], lut: &Lut3D, intensity: f32) {
-    if buffer.len() % 4 != 0 || !intensity.is_finite() || intensity <= 0.0 || !lut.has_valid_table() {
+    if buffer.len() % 4 != 0 || !intensity.is_finite() || intensity <= 0.0 || !lut.has_valid_table()
+    {
         return;
     }
     let intensity_clamped = intensity.clamp(0.0, 1.0);
@@ -373,8 +415,12 @@ pub fn apply_3d_lut(buffer: &mut [u8], lut: &Lut3D, intensity: f32) {
 /// Factory function to construct procedural film preset by identifier.
 pub fn create_film_preset(name: &str) -> Option<Lut3D> {
     match name.to_lowercase().as_str() {
-        "teal_orange" | "teal-orange" | "teal & orange" | "teal_and_orange" => Some(Lut3D::preset_teal_orange()),
-        "kodak_portra" | "kodak-portra" | "portra" | "kodak portra 400" => Some(Lut3D::preset_kodak_portra()),
+        "teal_orange" | "teal-orange" | "teal & orange" | "teal_and_orange" => {
+            Some(Lut3D::preset_teal_orange())
+        }
+        "kodak_portra" | "kodak-portra" | "portra" | "kodak portra 400" => {
+            Some(Lut3D::preset_kodak_portra())
+        }
         "film_noir" | "film-noir" | "noir" | "film noir" => Some(Lut3D::preset_film_noir()),
         _ => None,
     }

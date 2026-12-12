@@ -151,3 +151,11 @@ erDiagram
    firebase emulators:start
    ```
    Emulators run Auth (`:9099`), Functions (`:5001`), Hosting (`:5000`), Storage (`:9199`), Data Connect (`:9399`), and Emulator UI (`:4000`).
+
+---
+
+## 5. Frontend Firebase Auth & Cloud Sync (`www/`)
+
+- **`www/api/firebase.js`**: Initializes Firebase App, Auth (Google & Email/Password), and Cloud Storage (`uploadProjectAsset`, `uploadLutAsset`, `fetchStorageBlob`), auto-attaches `getIdToken()` to `StudioApiClient`, and connects to local Auth (`:9099`) & Storage (`:9199`) emulators when `VITE_USE_FIREBASE_EMULATORS=true`. When `VITE_FIREBASE_*` keys are unset (e.g. GitHub Pages static deployment), it cleanly falls back to **Local Only** mode without blocking Wasm processing.
+- **`www/api/cloudUi.js`**: Connects the **Cloud Account & Sync** panel (`#cloudGroup` in `www/index.html`) to Firebase Auth and REST API endpoints for saving/loading cloud projects and presets.
+

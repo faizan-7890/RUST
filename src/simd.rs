@@ -27,10 +27,8 @@ pub fn simd_apply_brightness(buffer: &mut [u8], value: f32) {
         let abs_val = int_val.unsigned_abs().min(255) as u8;
         // Construct mask to apply delta only to R, G, B channels and 0 to Alpha
         let delta_vec = u8x16(
-            abs_val, abs_val, abs_val, 0,
-            abs_val, abs_val, abs_val, 0,
-            abs_val, abs_val, abs_val, 0,
-            abs_val, abs_val, abs_val, 0,
+            abs_val, abs_val, abs_val, 0, abs_val, abs_val, abs_val, 0, abs_val, abs_val, abs_val,
+            0, abs_val, abs_val, abs_val, 0,
         );
 
         let mut chunks = buffer.chunks_exact_mut(16);
@@ -82,10 +80,8 @@ pub fn simd_apply_invert(buffer: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let invert_mask = u8x16(
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF,
+            0xFF, 0x00,
         );
 
         let mut chunks = buffer.chunks_exact_mut(16);
@@ -126,10 +122,8 @@ pub fn simd_apply_grayscale(buffer: &mut [u8]) {
     {
         let weights = i16x8(77, 150, 29, 0, 77, 150, 29, 0);
         let rgb_mask_u8 = u8x16(
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF,
+            0xFF, 0x00,
         );
         // Pick luminance bytes (0, 2, 4, 6) into RGB lanes; index >= 16 zeros Alpha before bitselect.
         let lum_swizzle = u8x16(0, 0, 0, 128, 2, 2, 2, 128, 4, 4, 4, 128, 6, 6, 6, 128);
@@ -163,7 +157,8 @@ pub fn simd_apply_grayscale(buffer: &mut [u8]) {
 
         let remainder = chunks.into_remainder();
         for chunk in remainder.chunks_exact_mut(4) {
-            let gray = ((chunk[0] as i32 * 77 + chunk[1] as i32 * 150 + chunk[2] as i32 * 29) >> 8) as u8;
+            let gray =
+                ((chunk[0] as i32 * 77 + chunk[1] as i32 * 150 + chunk[2] as i32 * 29) >> 8) as u8;
             chunk[0] = gray;
             chunk[1] = gray;
             chunk[2] = gray;
@@ -173,7 +168,8 @@ pub fn simd_apply_grayscale(buffer: &mut [u8]) {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         for chunk in buffer.chunks_exact_mut(4) {
-            let gray = ((chunk[0] as i32 * 77 + chunk[1] as i32 * 150 + chunk[2] as i32 * 29) >> 8) as u8;
+            let gray =
+                ((chunk[0] as i32 * 77 + chunk[1] as i32 * 150 + chunk[2] as i32 * 29) >> 8) as u8;
             chunk[0] = gray;
             chunk[1] = gray;
             chunk[2] = gray;
@@ -211,12 +207,18 @@ pub fn simd_unsharp_mask(buffer: &mut [u8], blurred: &[u8], amount: f32, thresho
         ) -> v128 {
             let o0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(orig));
             let d0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(diff));
-            let r0 = f32x4_min(f32x4_max(f32x4_add(o0, f32x4_mul(d0, amount_vec)), zero_f), max_f);
+            let r0 = f32x4_min(
+                f32x4_max(f32x4_add(o0, f32x4_mul(d0, amount_vec)), zero_f),
+                max_f,
+            );
             let i0 = i32x4_trunc_sat_f32x4(r0);
 
             let o1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(orig));
             let d1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(diff));
-            let r1 = f32x4_min(f32x4_max(f32x4_add(o1, f32x4_mul(d1, amount_vec)), zero_f), max_f);
+            let r1 = f32x4_min(
+                f32x4_max(f32x4_add(o1, f32x4_mul(d1, amount_vec)), zero_f),
+                max_f,
+            );
             let i1 = i32x4_trunc_sat_f32x4(r1);
 
             let sharp = i16x8_narrow_i32x4(i0, i1);
@@ -269,7 +271,7 @@ pub fn simd_unsharp_mask(buffer: &mut [u8], blurred: &[u8], amount: f32, thresho
 
         // Scalar remainder pass for trailing 1-3 pixels
         let rem_b = chunks_buf.into_remainder();
-        let rem_bl = chunks_blur.into_remainder();
+        let rem_bl = chunks_blur.remainder();
         for (orig, blur) in rem_b.chunks_exact_mut(4).zip(rem_bl.chunks_exact(4)) {
             for c in 0..3 {
                 let d = orig[c] as i32 - blur[c] as i32;
@@ -304,17 +306,19 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
     {
         let c128 = u16x8_splat(128);
         let rgb_mask_u8 = u8x16(
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
-            0xFF, 0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF,
+            0xFF, 0x00,
         );
 
         let mut chunks_curr = current.chunks_exact_mut(16);
         let mut chunks_base = base.chunks_exact(16);
         let mut chunks_mask = mask.chunks_exact(4);
 
-        for ((chunk_c, chunk_b), m_4) in chunks_curr.by_ref().zip(chunks_base.by_ref()).zip(chunks_mask.by_ref()) {
+        for ((chunk_c, chunk_b), m_4) in chunks_curr
+            .by_ref()
+            .zip(chunks_base.by_ref())
+            .zip(chunks_mask.by_ref())
+        {
             let m0 = m_4[0];
             let m1 = m_4[1];
             let m2 = m_4[2];
@@ -346,22 +350,32 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
 
             // Unsigned 16-bit weights for pixels 0 & 1 (max product = 255*255 = 65025 <= u16::MAX)
             let w_low = u16x8(
-                m0 as u16, m0 as u16, m0 as u16, 255,
-                m1 as u16, m1 as u16, m1 as u16, 255,
+                m0 as u16, m0 as u16, m0 as u16, 255, m1 as u16, m1 as u16, m1 as u16, 255,
             );
             let inv_w_low = u16x8(
-                (255 - m0) as u16, (255 - m0) as u16, (255 - m0) as u16, 0,
-                (255 - m1) as u16, (255 - m1) as u16, (255 - m1) as u16, 0,
+                (255 - m0) as u16,
+                (255 - m0) as u16,
+                (255 - m0) as u16,
+                0,
+                (255 - m1) as u16,
+                (255 - m1) as u16,
+                (255 - m1) as u16,
+                0,
             );
 
             // Unsigned 16-bit weights for pixels 2 & 3
             let w_high = u16x8(
-                m2 as u16, m2 as u16, m2 as u16, 255,
-                m3 as u16, m3 as u16, m3 as u16, 255,
+                m2 as u16, m2 as u16, m2 as u16, 255, m3 as u16, m3 as u16, m3 as u16, 255,
             );
             let inv_w_high = u16x8(
-                (255 - m2) as u16, (255 - m2) as u16, (255 - m2) as u16, 0,
-                (255 - m3) as u16, (255 - m3) as u16, (255 - m3) as u16, 0,
+                (255 - m2) as u16,
+                (255 - m2) as u16,
+                (255 - m2) as u16,
+                0,
+                (255 - m3) as u16,
+                (255 - m3) as u16,
+                (255 - m3) as u16,
+                0,
             );
 
             // Exact unsigned divide-by-255 with rounding: ((x + 128) + ((x + 128) >> 8)) >> 8
@@ -374,7 +388,10 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
 
             let curr_high = u16x8_extend_high_u8x16(v_curr);
             let base_high = u16x8_extend_high_u8x16(v_base);
-            let blend_high = u16x8_add(u16x8_mul(curr_high, w_high), u16x8_mul(base_high, inv_w_high));
+            let blend_high = u16x8_add(
+                u16x8_mul(curr_high, w_high),
+                u16x8_mul(base_high, inv_w_high),
+            );
             let t_high = u16x8_add(blend_high, c128);
             let res_high = u16x8_shr(u16x8_add(t_high, u16x8_shr(t_high, 8)), 8);
 
@@ -389,10 +406,14 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
         }
 
         let rem_c = chunks_curr.into_remainder();
-        let rem_b = chunks_base.into_remainder();
-        let rem_m = chunks_mask.into_remainder();
+        let rem_b = chunks_base.remainder();
+        let rem_m = chunks_mask.remainder();
 
-        for ((chunk_c, chunk_b), &m) in rem_c.chunks_exact_mut(4).zip(rem_b.chunks_exact(4)).zip(rem_m.iter()) {
+        for ((chunk_c, chunk_b), &m) in rem_c
+            .chunks_exact_mut(4)
+            .zip(rem_b.chunks_exact(4))
+            .zip(rem_m.iter())
+        {
             if m == 255 {
                 continue;
             } else if m == 0 {
@@ -402,9 +423,12 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
             } else {
                 let m_u32 = m as u32;
                 let inv_m = 255 - m_u32;
-                chunk_c[0] = ((m_u32 * chunk_c[0] as u32 + inv_m * chunk_b[0] as u32 + 127) / 255) as u8;
-                chunk_c[1] = ((m_u32 * chunk_c[1] as u32 + inv_m * chunk_b[1] as u32 + 127) / 255) as u8;
-                chunk_c[2] = ((m_u32 * chunk_c[2] as u32 + inv_m * chunk_b[2] as u32 + 127) / 255) as u8;
+                chunk_c[0] =
+                    ((m_u32 * chunk_c[0] as u32 + inv_m * chunk_b[0] as u32 + 127) / 255) as u8;
+                chunk_c[1] =
+                    ((m_u32 * chunk_c[1] as u32 + inv_m * chunk_b[1] as u32 + 127) / 255) as u8;
+                chunk_c[2] =
+                    ((m_u32 * chunk_c[2] as u32 + inv_m * chunk_b[2] as u32 + 127) / 255) as u8;
             }
         }
     }
@@ -424,9 +448,15 @@ pub fn simd_mask_composite(current: &mut [u8], base: &[u8], mask: &[u8]) {
             } else {
                 let m_u32 = m as u32;
                 let inv_m = 255 - m_u32;
-                chunk_curr[0] = ((m_u32 * chunk_curr[0] as u32 + inv_m * chunk_base[0] as u32 + 127) / 255) as u8;
-                chunk_curr[1] = ((m_u32 * chunk_curr[1] as u32 + inv_m * chunk_base[1] as u32 + 127) / 255) as u8;
-                chunk_curr[2] = ((m_u32 * chunk_curr[2] as u32 + inv_m * chunk_base[2] as u32 + 127) / 255) as u8;
+                chunk_curr[0] =
+                    ((m_u32 * chunk_curr[0] as u32 + inv_m * chunk_base[0] as u32 + 127) / 255)
+                        as u8;
+                chunk_curr[1] =
+                    ((m_u32 * chunk_curr[1] as u32 + inv_m * chunk_base[1] as u32 + 127) / 255)
+                        as u8;
+                chunk_curr[2] =
+                    ((m_u32 * chunk_curr[2] as u32 + inv_m * chunk_base[2] as u32 + 127) / 255)
+                        as u8;
             }
         }
     }
@@ -438,7 +468,9 @@ mod tests {
 
     #[test]
     fn test_simd_grayscale_preserves_alpha() {
-        let mut buf = vec![100, 150, 200, 180, 10, 20, 30, 0, 255, 255, 255, 255, 0, 0, 0, 42, 60, 120, 180, 99];
+        let mut buf = vec![
+            100, 150, 200, 180, 10, 20, 30, 0, 255, 255, 255, 255, 0, 0, 0, 42, 60, 120, 180, 99,
+        ];
         simd_apply_grayscale(&mut buf);
         assert_eq!(buf[3], 180);
         assert_eq!(buf[7], 0);
@@ -451,8 +483,13 @@ mod tests {
 
     #[test]
     fn test_simd_mask_composite_alpha_and_bright_pixels() {
-        let mut curr = vec![255, 240, 200, 255, 255, 255, 255, 128, 200, 100, 50, 200, 0, 0, 0, 255, 250, 250, 250, 77];
-        let base = vec![10, 20, 30, 255, 255, 255, 255, 255, 0, 0, 0, 255, 200, 150, 100, 255, 10, 10, 10, 255];
+        let mut curr = vec![
+            255, 240, 200, 255, 255, 255, 255, 128, 200, 100, 50, 200, 0, 0, 0, 255, 250, 250, 250,
+            77,
+        ];
+        let base = vec![
+            10, 20, 30, 255, 255, 255, 255, 255, 0, 0, 0, 255, 200, 150, 100, 255, 10, 10, 10, 255,
+        ];
         let mask = vec![0, 255, 128, 0, 200];
         simd_mask_composite(&mut curr, &base, &mask);
         assert_eq!(&curr[0..4], &[10, 20, 30, 255]);
@@ -471,4 +508,3 @@ mod tests {
         assert_eq!(buf, orig);
     }
 }
-

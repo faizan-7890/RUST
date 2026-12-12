@@ -80,7 +80,7 @@ pub fn oklab_to_linear(lab_l: f32, lab_a: f32, lab_b: f32) -> (f32, f32, f32) {
     let s = s_ * s_ * s_;
 
     // M1 inverse: LMS → linear RGB
-    let r =  4.076_741_66 * l - 3.307_711_59 * m + 0.230_969_94 * s;
+    let r = 4.076_741_66 * l - 3.307_711_59 * m + 0.230_969_94 * s;
     let g = -1.268_438_00 * l + 2.609_757_40 * m - 0.341_319_38 * s;
     let b = -0.004_196_09 * l - 0.703_418_61 * m + 1.707_614_70 * s;
 
@@ -281,7 +281,7 @@ pub fn apply_oklch_adjustments(
             }
         }
 
-        pixels[i]     = linear_to_srgb(r_out);
+        pixels[i] = linear_to_srgb(r_out);
         pixels[i + 1] = linear_to_srgb(g_out);
         pixels[i + 2] = linear_to_srgb(b_out);
         // pixels[i + 3] = alpha (unchanged)
@@ -299,7 +299,10 @@ mod tests {
     fn roundtrip_srgb_linear() {
         for v in [0u8, 1, 10, 127, 200, 254, 255] {
             let recovered = linear_to_srgb(srgb_to_linear(v));
-            assert!((recovered as i16 - v as i16).abs() <= 1, "v={v} -> {recovered}");
+            assert!(
+                (recovered as i16 - v as i16).abs() <= 1,
+                "v={v} -> {recovered}"
+            );
         }
     }
 
